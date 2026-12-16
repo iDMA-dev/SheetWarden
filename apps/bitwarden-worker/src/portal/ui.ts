@@ -456,6 +456,40 @@ export function renderPortalHtml(): string {
           <span id="bitwardenEmailText"></span>
           <button id="copyEmailBtn" class="btn btn-secondary" style="padding:6px 12px;font-size:12px;" data-i18n="copyBtn">Copy</button>
         </div>
+
+        <div id="regCodePendingBlock" class="hidden" style="margin-top: 14px;">
+          <label data-i18n-html="regCodeLabelHtml">One-Time Registration Code — required when clicking Create account in Bitwarden (paste into the <strong>Master password hint</strong> field; auto-cleared after signup)</label>
+          <div class="code-box">
+            <span id="regCodeText" style="font-size:16px;font-weight:700;letter-spacing:1.5px;color:#93c5fd;">—</span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button id="copyRegCodeBtn" type="button" class="btn btn-secondary" style="padding:6px 12px;font-size:12px;" data-i18n="copyBtn">Copy</button>
+              <button id="regenRegCodeBtn" type="button" class="btn btn-secondary" style="padding:6px 12px;font-size:12px;" data-i18n="regenRegCodeBtn">Generate New Code</button>
+            </div>
+          </div>
+          <p id="regCodeMeta" style="color: var(--muted); font-size: 12px; margin: 6px 0 0;"></p>
+        </div>
+
+        <div id="regCodeDoneBlock" class="hidden" style="margin-top: 14px;">
+          <span class="badge ok" data-i18n="regCodeDoneText">✓ Bitwarden account registered — new signups for this email are permanently locked.</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Official Open-Source Bitwarden Client Downloads (always visible) -->
+    <div class="card">
+      <h2 data-i18n="downloadCardHeading">📦 Download Official Open-Source Bitwarden Clients</h2>
+      <p style="color: var(--muted); margin-top: 4px;" data-i18n="downloadCardIntro">
+        Hugo Password Manager works directly with official open-source Bitwarden apps (Chrome/Edge/Firefox, Windows/macOS/Linux, iOS/Android). Choose Self-hosted and enter your Server URL above.
+      </p>
+      <div class="row">
+        <a href="https://bitwarden.com/download/" target="_blank" rel="noopener noreferrer" class="btn btn-primary" data-i18n="dlAllBtn">All Official Downloads ↗</a>
+        <a href="https://chromewebstore.google.com/detail/bitwarden-password-manage/nngceckbapebfimnlniiiahkandclblb" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" data-i18n="dlChromeBtn">Chrome / Edge / Brave ↗</a>
+        <a href="https://addons.mozilla.org/firefox/addon/bitwarden-password-manager/" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" data-i18n="dlFirefoxBtn">Firefox Add-on ↗</a>
+        <a href="https://github.com/bitwarden/clients/releases" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" data-i18n="dlDesktopBtn">Desktop (Win / macOS / Linux — GitHub) ↗</a>
+        <a href="https://apps.apple.com/app/bitwarden-password-manager/id1137397744" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" data-i18n="dlIosBtn">iOS App Store ↗</a>
+        <a href="https://play.google.com/store/apps/details?id=com.x8bit.bitwarden" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" data-i18n="dlAndroidPlayBtn">Android Google Play ↗</a>
+        <a href="https://mobileapp.bitwarden.com/fdroid/" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" data-i18n="dlAndroidFdroidBtn">Android F-Droid (Open-Source) ↗</a>
+        <a href="https://github.com/bitwarden/clients" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" data-i18n="dlSourceBtn">Bitwarden Source Code (GitHub) ↗</a>
       </div>
     </div>
   </div>
@@ -537,6 +571,24 @@ export function renderPortalHtml(): string {
         toastCopyUrl: 'Đã copy Server URL!',
         toastCopyBackupUrl: 'Đã copy Backup Server URL!',
         toastCopyEmail: 'Đã copy Email!',
+        regCodeLabelHtml: 'Mã xác nhận đăng ký 1 lần — bắt buộc khi bấm Create account trên Bitwarden (dán vào ô <strong>Master password hint</strong>; tự xóa sau khi tạo xong)',
+        regenRegCodeBtn: 'Tạo mã mới',
+        regCodeDoneText: '✓ Tài khoản Bitwarden đã tạo — đã khóa đăng ký mới cho email này.',
+        regCodeExpiredText: 'Mã đã hết hạn hoặc chưa tạo. Bấm "Tạo mã mới" để lấy mã mới.',
+        regCodeValidUntilPrefix: 'Có hiệu lực 15 phút (hết hạn lúc ',
+        toastCopyRegCode: 'Đã copy Mã xác nhận đăng ký!',
+        toastRegenRegCodeOk: 'Đã tạo Mã xác nhận đăng ký mới!',
+        regCodeEmpty: 'Chưa có mã',
+        downloadCardHeading: '📦 Tải ứng dụng Bitwarden mã nguồn mở chính chủ',
+        downloadCardIntro: 'Hugo Password Manager tương thích trực tiếp với ứng dụng Bitwarden chính chủ (Chrome/Edge/Firefox, Windows/macOS/Linux, iOS/Android). Chọn Self-hosted và dán Server URL ở trên.',
+        dlAllBtn: 'Trang tải chính thức ↗',
+        dlChromeBtn: 'Chrome / Edge / Brave ↗',
+        dlFirefoxBtn: 'Firefox Add-on ↗',
+        dlDesktopBtn: 'Desktop (Win / macOS / Linux — GitHub) ↗',
+        dlIosBtn: 'iOS App Store ↗',
+        dlAndroidPlayBtn: 'Android Google Play ↗',
+        dlAndroidFdroidBtn: 'Android F-Droid (Mã nguồn mở) ↗',
+        dlSourceBtn: 'Mã nguồn Bitwarden (GitHub) ↗',
       },
       en: {
         subtitleHtml: 'Open-Source Zero-Knowledge Vault • Stored in your own Google Drive • <a href="https://github.com/iDMA-dev/SheetWarden" target="_blank" rel="noopener" style="color:#93c5fd;">GitHub Source ↗</a>',
@@ -608,6 +660,24 @@ export function renderPortalHtml(): string {
         toastCopyUrl: 'Copied Server URL!',
         toastCopyBackupUrl: 'Copied Backup Server URL!',
         toastCopyEmail: 'Copied Email!',
+        regCodeLabelHtml: 'One-Time Registration Code — required when clicking Create account in Bitwarden (paste into the <strong>Master password hint</strong> field; auto-cleared after signup)',
+        regenRegCodeBtn: 'Generate New Code',
+        regCodeDoneText: '✓ Bitwarden account registered — new signups for this email are permanently locked.',
+        regCodeExpiredText: 'Code expired or missing. Click "Generate New Code" to issue a new one.',
+        regCodeValidUntilPrefix: 'Valid for 15 minutes (expires at ',
+        toastCopyRegCode: 'Copied Registration Code!',
+        toastRegenRegCodeOk: 'Issued a new Registration Code!',
+        regCodeEmpty: 'Expired',
+        downloadCardHeading: '📦 Download Official Open-Source Bitwarden Clients',
+        downloadCardIntro: 'Hugo Password Manager works directly with official open-source Bitwarden apps (Chrome/Edge/Firefox, Windows/macOS/Linux, iOS/Android). Choose Self-hosted and enter your Server URL above.',
+        dlAllBtn: 'All Official Downloads ↗',
+        dlChromeBtn: 'Chrome / Edge / Brave ↗',
+        dlFirefoxBtn: 'Firefox Add-on ↗',
+        dlDesktopBtn: 'Desktop (Win / macOS / Linux — GitHub) ↗',
+        dlIosBtn: 'iOS App Store ↗',
+        dlAndroidPlayBtn: 'Android Google Play ↗',
+        dlAndroidFdroidBtn: 'Android F-Droid (Open-Source) ↗',
+        dlSourceBtn: 'Bitwarden Source Code (GitHub) ↗',
       },
     };
 
@@ -757,10 +827,29 @@ export function renderPortalHtml(): string {
         $('boundSheetName').textContent = me.binding.spreadsheetName || 'Google Sheet';
         $('boundSheetId').textContent = me.binding.spreadsheetId;
         $('openSheetLink').href = 'https://docs.google.com/spreadsheets/d/' + encodeURIComponent(me.binding.spreadsheetId) + '/edit';
+
+        if (me.registration && me.registration.registered) {
+          $('regCodePendingBlock').classList.add('hidden');
+          $('regCodeDoneBlock').classList.remove('hidden');
+        } else {
+          $('regCodePendingBlock').classList.remove('hidden');
+          $('regCodeDoneBlock').classList.add('hidden');
+          const code = me.registration && me.registration.code;
+          $('regCodeText').textContent = code || t('regCodeEmpty');
+          $('copyRegCodeBtn').disabled = !code;
+          if (code && me.registration.expiresAt) {
+            const expTime = new Date(me.registration.expiresAt).toLocaleTimeString();
+            $('regCodeMeta').textContent = t('regCodeValidUntilPrefix') + expTime + ')';
+          } else {
+            $('regCodeMeta').textContent = t('regCodeExpiredText');
+          }
+        }
       } else {
         $('bindingStatusBadge').textContent = t('statusNotConnected');
         $('bindingStatusBadge').className = 'badge warn';
         $('bindingDetails').classList.add('hidden');
+        $('regCodePendingBlock').classList.add('hidden');
+        $('regCodeDoneBlock').classList.add('hidden');
       }
     }
 
@@ -913,6 +1002,32 @@ export function renderPortalHtml(): string {
     $('copyEmailBtn').addEventListener('click', () => {
       navigator.clipboard.writeText($('bitwardenEmailText').textContent);
       showToast(t('toastCopyEmail'));
+    });
+
+    $('copyRegCodeBtn').addEventListener('click', () => {
+      const code = currentState && currentState.registration && currentState.registration.code;
+      if (!code) return;
+      navigator.clipboard.writeText(code);
+      showToast(t('toastCopyRegCode'));
+    });
+
+    $('regenRegCodeBtn').addEventListener('click', async () => {
+      const btn = $('regenRegCodeBtn');
+      btn.disabled = true;
+      try {
+        const res = await api('/portal/api/registration-code', { method: 'POST' });
+        if (currentState) {
+          currentState.registration = res.registration;
+          renderState(currentState);
+        } else {
+          await init();
+        }
+        showToast(t('toastRegenRegCodeOk'));
+      } catch (e) {
+        showToast(e.message, false);
+      } finally {
+        btn.disabled = false;
+      }
     });
 
     applyLanguage(detectInitialLang(), false);

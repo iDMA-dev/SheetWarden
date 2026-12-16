@@ -340,6 +340,11 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     expect(homeHtml).toContain('hugo_portal_lang');
     expect(homeHtml).toContain('Sign in with Your Own Google OAuth');
     expect(homeHtml).toContain('Đăng nhập bằng Google OAuth của riêng bạn');
+    expect(homeHtml).toContain('id="regCodeText"');
+    expect(homeHtml).toContain('id="regenRegCodeBtn"');
+    expect(homeHtml).toContain('https://bitwarden.com/download/');
+    expect(homeHtml).toContain('https://github.com/bitwarden/clients/releases');
+    expect(homeHtml).toContain('https://github.com/bitwarden/clients');
 
     // Unconnected user cannot register yet
     const unconnectedReg = await req(
@@ -384,14 +389,23 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     expect(aliceCreate.status).toBe(200);
     const aliceBind = (await aliceCreate.json()) as {
       binding: { spreadsheetId: string; folderName: string };
+      registration: { registered: boolean; code: string | null; expiresAt: number | null };
     };
     expect(aliceBind.binding.folderName).toBe('Alice_Vault_Folder');
+    expect(aliceBind.registration.registered).toBe(false);
+    expect(aliceBind.registration.code).toMatch(/^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
+    expect(typeof aliceBind.registration.expiresAt).toBe('number');
 
-    // Verify /portal/api/me never leaks encryptedRefreshToken
+    // Verify /portal/api/me never leaks encryptedRefreshToken and exposes active registration code
     const aliceMe = await req('/portal/api/me', { headers: { Cookie: aliceCookie } });
     const aliceMeJson = await aliceMe.text();
     expect(aliceMeJson).not.toContain('encryptedRefreshToken');
     expect(aliceMeJson).not.toContain('rt_alice');
+    const aliceMeParsed = JSON.parse(aliceMeJson) as {
+      registration: { registered: boolean; code: string | null };
+    };
+    expect(aliceMeParsed.registration.registered).toBe(false);
+    expect(aliceMeParsed.registration.code).toBe(aliceBind.registration.code);
 
     // 2. Bob logs in via Google OAuth & selects his existing Sheet inside ExistingFolder
     const bobCookie = await portalLogin('bob');
@@ -403,12 +417,89 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     expect(bobSelect.status).toBe(200);
     const bobBind = (await bobSelect.json()) as {
       binding: { spreadsheetId: string; folderName: string };
+      registration: { registered: boolean; code: string | null; expiresAt: number | null };
     };
     expect(bobBind.binding.spreadsheetId).toBe('sht_bob_existing');
     expect(bobBind.binding.folderName).toBe('ExistingFolder');
+    expect(bobBind.registration.registered).toBe(false);
+    expect(bobBind.registration.code).toMatch(/^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
 
-    // 3. Helper: register & login a Bitwarden account for a connected user
-    async function bwRegisterAndLogin(email: string, passwordHash: string) {
+    // 3. Enforce Portal one-time registration code for Alice before allowing registration
+    const aliceHash = bytesToBase64(randomBytes(32));
+    const aliceVerifyRes = await req('/identity/accounts/register/send-verification-email', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'alice@gmail.com' }),
+    });
+    expect(aliceVerifyRes.status).toBe(200);
+    const aliceVerifyToken = (await aliceVerifyRes.json()) as string;
+
+    // Reject missing code
+    const aliceNoCode = await req('/identity/accounts/register/finish', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'alice@gmail.com',
+        masterPasswordHash: aliceHash,
+        userSymmetricKey: '2.alice@gmail.com_key',
+        emailVerificationToken: aliceVerifyToken,
+        kdf: 0,
+        kdfIterations: 600000,
+      }),
+    });
+    expect(aliceNoCode.status).toBe(400);
+
+    // Reject wrong code
+    const aliceWrongCode = await req('/identity/accounts/register/finish', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'alice@gmail.com',
+        masterPasswordHash: aliceHash,
+        userSymmetricKey: '2.alice@gmail.com_key',
+        emailVerificationToken: aliceVerifyToken,
+        masterPasswordHint: 'AAAA-0000',
+        kdf: 0,
+        kdfIterations: 600000,
+      }),
+    });
+    expect(aliceWrongCode.status).toBe(400);
+
+    // Regenerate registration code invalidates previous code and issues a new working one
+    const regenRes = await req('/portal/api/registration-code', {
+      method: 'POST',
+      headers: { Cookie: aliceCookie },
+    });
+    expect(regenRes.status).toBe(200);
+    const regenJson = (await regenRes.json()) as {
+      registration: { code: string };
+    };
+    const aliceNewCode = regenJson.registration.code;
+    expect(aliceNewCode).toMatch(/^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
+
+    if (aliceNewCode !== aliceBind.registration.code) {
+      const aliceOldCodeRes = await req('/identity/accounts/register/finish', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'alice@gmail.com',
+          masterPasswordHash: aliceHash,
+          userSymmetricKey: '2.alice@gmail.com_key',
+          emailVerificationToken: aliceVerifyToken,
+          masterPasswordHint: aliceBind.registration.code,
+          kdf: 0,
+          kdfIterations: 600000,
+        }),
+      });
+      expect(aliceOldCodeRes.status).toBe(400);
+    }
+
+    // Helper: register & login a Bitwarden account for a connected user with Portal code
+    async function bwRegisterAndLogin(
+      email: string,
+      passwordHash: string,
+      regCode: string,
+    ) {
       const vRes = await req('/identity/accounts/register/send-verification-email', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -425,6 +516,7 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
           masterPasswordHash: passwordHash,
           userSymmetricKey: `2.${email}_key`,
           emailVerificationToken: token,
+          masterPasswordHint: regCode,
           kdf: 0,
           kdfIterations: 600000,
         }),
@@ -446,10 +538,33 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
       return (await loginRes.json()) as { access_token: string };
     }
 
-    const aliceHash = bytesToBase64(randomBytes(32));
     const bobHash = bytesToBase64(randomBytes(32));
-    const aliceBw = await bwRegisterAndLogin('alice@gmail.com', aliceHash);
-    const bobBw = await bwRegisterAndLogin('bob@gmail.com', bobHash);
+    const aliceBw = await bwRegisterAndLogin('alice@gmail.com', aliceHash, aliceNewCode);
+    const bobBw = await bwRegisterAndLogin(
+      'bob@gmail.com',
+      bobHash,
+      bobBind.registration.code!,
+    );
+
+    // After registration: /portal/api/me shows registered=true, code burned, and regen returns 409
+    const aliceMeAfter = (await (
+      await req('/portal/api/me', { headers: { Cookie: aliceCookie } })
+    ).json()) as { registration: { registered: boolean; code: string | null; expiresAt: number | null } };
+    expect(aliceMeAfter.registration).toEqual({
+      registered: true,
+      code: null,
+      expiresAt: null,
+    });
+    const aliceRegenAfter = await req('/portal/api/registration-code', {
+      method: 'POST',
+      headers: { Cookie: aliceCookie },
+    });
+    expect(aliceRegenAfter.status).toBe(409);
+
+    const aliceSheetCheck = driveState.sheets.get(aliceBind.binding.spreadsheetId)!;
+    expect(JSON.stringify(aliceSheetCheck.tabs.get('BW_Users')!.rows)).not.toContain(
+      aliceNewCode,
+    );
 
     // 4. Alice creates a folder & cipher in HER Sheet; Bob creates a cipher in HIS Sheet
     const aliceFolderRes = await req('/api/folders', {
@@ -682,11 +797,14 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
       oauthMode: string;
       oauthClientIdPreview: string;
       backupServerUrl: string;
+      registration: { registered: boolean; code: string | null };
     };
     expect(meJson.authenticated).toBe(true);
     expect(meJson.oauthMode).toBe('byo');
     expect(meJson.oauthClientIdPreview).toBe('alice-own.apps.g...');
     expect(meJson.backupServerUrl).toBe('https://pass2.idma.dev');
+    expect(meJson.registration.registered).toBe(false);
+    expect(meJson.registration.code).toMatch(/^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
     expect(meText).not.toContain('GOCSPX-alice-own-secret');
     expect(meText).not.toContain('encryptedOAuthClientSecret');
 
@@ -697,8 +815,9 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email: 'alice@gmail.com' }),
     });
+    expect(vRes.status).toBe(200);
     const emailToken = (await vRes.json()) as string;
-    await req('/identity/accounts/register/finish', {
+    const finishRes = await req('/identity/accounts/register/finish', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -706,10 +825,12 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
         masterPasswordHash: aliceHash,
         userSymmetricKey: '2.alice_key',
         emailVerificationToken: emailToken,
+        masterPasswordHint: meJson.registration.code,
         kdf: 0,
         kdfIterations: 600000,
       }),
     });
+    expect(finishRes.status).toBe(200);
     const tokRes = await req('/identity/connect/token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },

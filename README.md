@@ -6,6 +6,20 @@
 
 Connect official open-source Bitwarden clients (**Chrome / Edge / Brave / Firefox extensions, Windows / macOS / Linux desktop apps, iOS / Android mobile apps, and CLI**) with zero custom client builds required.
 
+### Download Official Open-Source Bitwarden Clients
+
+| Platform | Official Open-Source Download Link |
+| :--- | :--- |
+| **All Platforms Overview** | [bitwarden.com/download](https://bitwarden.com/download/) |
+| **Chrome / Edge / Brave / Arc** | [Chrome Web Store](https://chromewebstore.google.com/detail/bitwarden-password-manage/nngceckbapebfimnlniiiahkandclblb) |
+| **Firefox** | [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/bitwarden-password-manager/) |
+| **Desktop (Windows / macOS / Linux)** | [GitHub Releases (`bitwarden/clients`)](https://github.com/bitwarden/clients/releases) |
+| **iOS (iPhone / iPad)** | [Apple App Store](https://apps.apple.com/app/bitwarden-password-manager/id1137397744) |
+| **Android (Google Play / Open-Source F-Droid)** | [Google Play](https://play.google.com/store/apps/details?id=com.x8bit.bitwarden) · [F-Droid Repo](https://mobileapp.bitwarden.com/fdroid/) |
+| **Bitwarden Client Source Code** | [github.com/bitwarden/clients](https://github.com/bitwarden/clients) |
+
+> **First-Time Signup Protection:** After connecting your Google Sheet on the Web Portal (`/`), the Portal displays an **8-character One-Time Registration Code** (valid for 15 minutes). Paste that code into Bitwarden's **Master password hint** field when creating your account for the first time — once verified, the code is burned and cleared automatically, and additional devices just sign in normally.
+
 > **Trademark Notice:** Hugo Password Manager is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Bitwarden, Inc.
 
 > **Non-Technical Users (Zero Coding Required):** Want an AI assistant (Google Antigravity, Cursor, Claude Code, Windsurf, or GitHub Copilot) to install and configure everything for you automatically? Follow the **[AI-Assisted Setup Guide](./docs/en/AI_SETUP_GUIDE.md)**.

@@ -6,8 +6,11 @@ import {
   verifyTotpCode,
 } from '@hugo-pass/crypto-core';
 import {
+  deleteRegistrationCode,
+  getActiveRegistrationCode,
   getUserStorageBinding,
   isEmailAllowedForPortal,
+  normalizeRegistrationCode,
   registerPortalRoutes,
   resolveEmailByUserId,
   resolveUserOAuthCredentials,
@@ -482,9 +485,11 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
     }
 
     let storage: BitwardenStorageAdapter;
+    let binding: UserStorageBinding | null;
     try {
       const resolved = await resolveStorage(c, { email });
       storage = resolved.storage;
+      binding = resolved.binding;
     } catch (err) {
       if (err instanceof StorageNotConnectedError) {
         return c.json(bwError(err.message), 400);
@@ -495,6 +500,22 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
     await storage.ensureSchema();
     if (await storage.getUserByEmail(email)) {
       return c.json(bwError('Email is already registered.'), 400);
+    }
+
+    if (binding) {
+      const activeCode = await getActiveRegistrationCode(
+        c.get('kv'),
+        c.env.SERVER_ENC_KEY,
+        email,
+      );
+      if (!activeCode) {
+        return c.json(
+          bwError(
+            `Portal registration code required or expired. Open ${getOrigin(c)}/ to generate a 15-minute registration code first.`,
+          ),
+          400,
+        );
+      }
     }
 
     const token = await signRegisterVerifyJwt(email, c.env.JWT_SECRET);
@@ -518,8 +539,8 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
     const email = String(body.email ?? '').trim().toLowerCase();
     const masterPasswordHash = String(body.masterPasswordHash ?? '');
     const key = String(body.userSymmetricKey ?? body.key ?? '');
-    const name = body.name ? String(body.name) : null;
-    const hint = body.masterPasswordHint ? String(body.masterPasswordHint) : null;
+    let name = body.name ? String(body.name) : null;
+    let hint = body.masterPasswordHint ? String(body.masterPasswordHint) : null;
     const keys = body.keys as
       | { publicKey?: string; encryptedPrivateKey?: string }
       | undefined;
@@ -557,6 +578,73 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
     await storage.ensureSchema();
     if (await storage.getUserByEmail(email)) {
       return c.json(bwError('Email is already registered.'), 400);
+    }
+
+    if (binding) {
+      const ipHash = await getIpHash(c);
+      const regRateKey = `bw:rl:reg:${ipHash}:${email}`;
+      const rl = await checkRateLimit(kv, regRateKey, MAX_LOGIN_ATTEMPTS);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSeconds));
+        return c.json(
+          bwError('Too many invalid registration code attempts. Try again later.'),
+          429,
+        );
+      }
+
+      const activeCode = await getActiveRegistrationCode(
+        kv,
+        c.env.SERVER_ENC_KEY,
+        email,
+      );
+      if (!activeCode) {
+        return c.json(
+          bwError(
+            `Portal registration code required or expired. Open ${getOrigin(c)}/ to generate a new 15-minute registration code.`,
+          ),
+          400,
+        );
+      }
+
+      const hintNorm = hint ? normalizeRegistrationCode(hint) : '';
+      const nameNorm = name ? normalizeRegistrationCode(name) : '';
+      const hintHash = hintNorm ? await sha256Hex(hintNorm) : '';
+      const nameHash = nameNorm ? await sha256Hex(nameNorm) : '';
+      const matchedHint = Boolean(
+        hintHash && constantTimeEqualStrings(hintHash, activeCode.codeHash),
+      );
+      const matchedName = Boolean(
+        !matchedHint &&
+          nameHash &&
+          constantTimeEqualStrings(nameHash, activeCode.codeHash),
+      );
+
+      if (!matchedHint && !matchedName) {
+        await recordRateLimitFailure(kv, regRateKey, RATE_LIMIT_WINDOW_SEC);
+        await storage.appendAuditLog({
+          timestamp: new Date().toISOString(),
+          event: 'REGISTER_CODE_FAIL',
+          deviceId: 'setup',
+          ipHash,
+          status: 'FAILURE',
+          detail: email,
+        });
+        return c.json(
+          bwError(
+            `Invalid Portal registration code. Copy the 8-character code shown on ${getOrigin(c)}/ and paste it into the "Master password hint" field.`,
+          ),
+          400,
+        );
+      }
+
+      await resetRateLimit(kv, regRateKey);
+      await deleteRegistrationCode(kv, email);
+      if (matchedHint) {
+        hint = null;
+      }
+      if (matchedName) {
+        name = null;
+      }
     }
 
     const salt = generateRandomToken(16);

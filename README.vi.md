@@ -4,7 +4,21 @@
 
 **Hugo Password Manager** là hệ thống backend quản lý mật khẩu mã nguồn mở **Zero-Knowledge (Không biết mật khẩu người dùng)**, tương thích chuẩn **Bitwarden**, chạy serverless trên **Cloudflare Workers + Cloudflare D1** và lưu trữ toàn bộ Vault đã mã hóa của từng người dùng ngay trên **Google Sheet cá nhân của chính họ** (Bring-Your-Own Google Drive Storage).
 
-Bạn có thể kết nối trực tiếp các ứng dụng **Bitwarden chính chủ** (**Chrome / Edge / Brave / Firefox Extension, Windows / macOS / Linux Desktop, iOS / Android Mobile, và CLI**) mà không cần cài phần mềm lạ bên thứ ba.
+Bạn có thể kết nối trực tiếp các ứng dụng **Bitwarden mã nguồn mở chính chủ** (**Chrome / Edge / Brave / Firefox Extension, Windows / macOS / Linux Desktop, iOS / Android Mobile, và CLI**) mà không cần cài phần mềm lạ bên thứ ba.
+
+### Tải ứng dụng Bitwarden mã nguồn mở chính chủ
+
+| Nền tảng | Link tải chính thức & Mã nguồn mở |
+| :--- | :--- |
+| **Tổng hợp tất cả nền tảng** | [bitwarden.com/download](https://bitwarden.com/download/) |
+| **Chrome / Edge / Brave / Cốc Cốc** | [Chrome Web Store](https://chromewebstore.google.com/detail/bitwarden-password-manage/nngceckbapebfimnlniiiahkandclblb) |
+| **Firefox** | [Firefox Add-ons](https://addons.mozilla.org/firefox/addon/bitwarden-password-manager/) |
+| **Desktop (Windows / macOS / Linux)** | [GitHub Releases (`bitwarden/clients`)](https://github.com/bitwarden/clients/releases) |
+| **iOS (iPhone / iPad)** | [Apple App Store](https://apps.apple.com/app/bitwarden-password-manager/id1137397744) |
+| **Android (Google Play / F-Droid mã nguồn mở)** | [Google Play](https://play.google.com/store/apps/details?id=com.x8bit.bitwarden) · [F-Droid Repo](https://mobileapp.bitwarden.com/fdroid/) |
+| **Mã nguồn mở Bitwarden Client** | [github.com/bitwarden/clients](https://github.com/bitwarden/clients) |
+
+> **Bảo vệ đăng ký lần đầu bằng Mã xác nhận trên Portal:** Ngay sau khi kết nối Google Sheet trên Web Portal (`/`), Portal sẽ cấp một **Mã xác nhận 1 lần gồm 8 ký tự** (hiệu lực 15 phút). Khi tạo tài khoản trên Bitwarden lần đầu, hãy dán mã này vào ô **Master password hint** — hệ thống sẽ đối chiếu, tiêu hủy mã ngay lập tức và tự xóa sạch trường hint; các thiết bị sau chỉ cần đăng nhập bình thường.
 
 > **Lưu ý thương hiệu:** Hugo Password Manager là dự án mã nguồn mở độc lập, không liên kết, không được tài trợ hay chứng thực bởi Bitwarden, Inc.
 

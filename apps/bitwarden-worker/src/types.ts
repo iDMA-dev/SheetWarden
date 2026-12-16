@@ -71,6 +71,13 @@ export interface OAuthStateRecord {
   createdAt: number;
 }
 
+export interface RegistrationCodeRecord {
+  codeHash: string;
+  encryptedCode: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
 export interface BwUserRecord {
   id: string;
   email: string;

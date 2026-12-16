@@ -3,6 +3,7 @@ import {
   decryptAtRest,
   encryptAtRest,
   generateRandomToken,
+  sha256Hex,
 } from '../security/crypto.js';
 import {
   DRIVE_SHEET_MIME,
@@ -22,6 +23,7 @@ import type {
   KVStore,
   OAuthStateRecord,
   PortalSessionRecord,
+  RegistrationCodeRecord,
   UserStorageBinding,
 } from '../types.js';
 import { renderPortalHtml } from './ui.js';
@@ -29,6 +31,8 @@ import { renderPortalHtml } from './ui.js';
 const PORTAL_COOKIE_NAME = 'hugo_portal_sid';
 const PORTAL_SESSION_TTL_SEC = 3600;
 const OAUTH_STATE_TTL_SEC = 600;
+const REG_CODE_TTL_SEC = 15 * 60;
+const REG_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 export function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
   const out: Record<string, string> = {};
@@ -87,6 +91,88 @@ function oauthClientSecretAad(email: string): string {
 
 function oauthStateSecretAad(state: string): string {
   return `hugo-bw:oauth-state-cs:v1:${state}`;
+}
+
+export function normalizeRegistrationCode(raw: string): string {
+  return raw.trim().toUpperCase().replace(/[\s-]+/g, '');
+}
+
+function registrationCodeKey(email: string): string {
+  return `bw:regcode:${email.trim().toLowerCase()}`;
+}
+
+function registrationCodeAad(email: string): string {
+  return `hugo-bw:regcode:v1:${email.trim().toLowerCase()}`;
+}
+
+function generateRegistrationCode(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  const chars = Array.from(bytes, (b) => REG_CODE_ALPHABET[b % REG_CODE_ALPHABET.length]).join('');
+  return `${chars.slice(0, 4)}-${chars.slice(4, 8)}`;
+}
+
+/**
+ * Generates and stores an encrypted 15-minute single-use registration code for an email.
+ */
+export async function issueRegistrationCode(
+  kv: KVStore,
+  serverEncKey: string,
+  email: string,
+): Promise<{ code: string; expiresAt: number }> {
+  const normalizedEmail = email.trim().toLowerCase();
+  const code = generateRegistrationCode();
+  const codeHash = await sha256Hex(normalizeRegistrationCode(code));
+  const encryptedCode = await encryptAtRest(
+    serverEncKey,
+    code,
+    registrationCodeAad(normalizedEmail),
+  );
+  const now = Date.now();
+  const expiresAt = now + REG_CODE_TTL_SEC * 1000;
+  const record: RegistrationCodeRecord = {
+    codeHash,
+    encryptedCode,
+    createdAt: now,
+    expiresAt,
+  };
+  await kv.put(registrationCodeKey(normalizedEmail), JSON.stringify(record), {
+    expirationTtl: REG_CODE_TTL_SEC,
+  });
+  return { code, expiresAt };
+}
+
+/**
+ * Retrieves the currently active Portal registration code for an email, if unexpired.
+ */
+export async function getActiveRegistrationCode(
+  kv: KVStore,
+  serverEncKey: string,
+  email: string,
+): Promise<{ code: string; codeHash: string; expiresAt: number } | null> {
+  const normalizedEmail = email.trim().toLowerCase();
+  const raw = await kv.get(registrationCodeKey(normalizedEmail));
+  if (!raw) return null;
+  const rec = JSON.parse(raw) as RegistrationCodeRecord;
+  if (Date.now() > rec.expiresAt) {
+    await kv.delete(registrationCodeKey(normalizedEmail));
+    return null;
+  }
+  const code = await decryptAtRest(
+    serverEncKey,
+    rec.encryptedCode,
+    registrationCodeAad(normalizedEmail),
+  );
+  return { code, codeHash: rec.codeHash, expiresAt: rec.expiresAt };
+}
+
+/**
+ * Deletes any active Portal registration code for an email after use or disconnect.
+ */
+export async function deleteRegistrationCode(
+  kv: KVStore,
+  email: string,
+): Promise<void> {
+  await kv.delete(registrationCodeKey(email));
 }
 
 export async function resolveUserOAuthCredentials(
@@ -455,6 +541,26 @@ export function registerPortalRoutes<
       ? `${session.oauthClientId.slice(0, 16)}...`
       : null;
 
+    let registration:
+      | { registered: boolean; code: string | null; expiresAt: number | null }
+      | null = null;
+    if (binding) {
+      if (binding.userId) {
+        registration = { registered: true, code: null, expiresAt: null };
+      } else {
+        const active = await getActiveRegistrationCode(
+          kv,
+          c.env.SERVER_ENC_KEY,
+          session.email,
+        );
+        registration = {
+          registered: false,
+          code: active?.code ?? null,
+          expiresAt: active?.expiresAt ?? null,
+        };
+      }
+    }
+
     return c.json({
       authenticated: true,
       email: session.email,
@@ -463,6 +569,7 @@ export function registerPortalRoutes<
       serverOAuthEnabled,
       backupServerUrl,
       binding: safeBinding,
+      registration,
       pickerConfig: {
         enabled: Boolean(
           c.env.GOOGLE_PICKER_API_KEY &&
@@ -569,6 +676,13 @@ export function registerPortalRoutes<
     };
     await saveUserStorageBinding(kv, binding);
 
+    const registration = binding.userId
+      ? { registered: true, code: null, expiresAt: null }
+      : {
+          registered: false,
+          ...(await issueRegistrationCode(kv, c.env.SERVER_ENC_KEY, auth.session.email)),
+        };
+
     return c.json({
       ok: true,
       binding: {
@@ -578,6 +692,7 @@ export function registerPortalRoutes<
         folderId: binding.folderId,
         folderName: binding.folderName,
       },
+      registration,
     });
   });
 
@@ -636,12 +751,13 @@ export function registerPortalRoutes<
       fetchImpl: fetchFn,
     });
     await adapter.ensureSchema();
+    const existingUser = await adapter.getUserByEmail(auth.session.email);
 
     const existing = await getUserStorageBinding(kv, auth.session.email);
     const nowIso = new Date().toISOString();
     const binding: UserStorageBinding = {
       email: auth.session.email,
-      userId: existing?.userId,
+      userId: existingUser?.id ?? existing?.userId,
       provider: 'google-oauth',
       spreadsheetId: meta.id,
       spreadsheetName: meta.name,
@@ -655,6 +771,13 @@ export function registerPortalRoutes<
     };
     await saveUserStorageBinding(kv, binding);
 
+    const registration = binding.userId
+      ? { registered: true, code: null, expiresAt: null }
+      : {
+          registered: false,
+          ...(await issueRegistrationCode(kv, c.env.SERVER_ENC_KEY, auth.session.email)),
+        };
+
     return c.json({
       ok: true,
       binding: {
@@ -663,6 +786,32 @@ export function registerPortalRoutes<
         spreadsheetName: binding.spreadsheetName,
         folderId: binding.folderId,
         folderName: binding.folderName,
+      },
+      registration,
+    });
+  });
+
+  app.post('/portal/api/registration-code', async (c) => {
+    const auth = await requirePortalSession(c);
+    if (auth instanceof Response) return auth;
+    const kv = c.get('kv');
+    const binding = await getUserStorageBinding(kv, auth.session.email);
+    if (!binding) {
+      return c.json({ error: 'Connect a Google Sheet first.' }, 400);
+    }
+    if (binding.userId) {
+      return c.json(
+        { error: 'Bitwarden account is already registered for this email.' },
+        409,
+      );
+    }
+    const reg = await issueRegistrationCode(kv, c.env.SERVER_ENC_KEY, auth.session.email);
+    return c.json({
+      ok: true,
+      registration: {
+        registered: false,
+        code: reg.code,
+        expiresAt: reg.expiresAt,
       },
     });
   });
@@ -691,6 +840,7 @@ export function registerPortalRoutes<
           await kv.delete(`bw:binding:uid:${binding.userId}`);
         }
         await kv.delete(`bw:google:at:${session.email}`);
+        await deleteRegistrationCode(kv, session.email);
       }
       await kv.delete(`bw:portal:sid:${sid}`);
     }
