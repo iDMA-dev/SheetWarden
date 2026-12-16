@@ -1,0 +1,27 @@
+{
+  "name": "hugo-pass-manager",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "dev": "npm run dev -w @hugo-pass/bitwarden-worker",
+    "deploy": "npm run deploy -w @hugo-pass/bitwarden-worker",
+    "dry-run": "npm run dry-run -w @hugo-pass/bitwarden-worker",
+    "dev:worker": "npm run dev -w @hugo-pass/worker",
+    "deploy:worker": "npm run deploy -w @hugo-pass/worker"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

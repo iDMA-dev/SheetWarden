@@ -1,0 +1,13 @@
+name = "hugo-pass-worker"
+main = "src/index.ts"
+compatibility_date = "2024-12-01"
+
+[vars]
+ALLOWED_ORIGINS = "chrome-extension://*,http://localhost:*"
+STORAGE_MODE = "google-sheets"
+
+# Create KV namespace via: npx wrangler kv namespace create HUGO_PASS_KV
+# Then replace the placeholder id below before running `wrangler deploy`.
+[[kv_namespaces]]
+binding = "HUGO_PASS_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"

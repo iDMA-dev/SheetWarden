@@ -1,0 +1,12 @@
+# Copy to `.dev.vars` for local `wrangler dev` testing (NEVER commit `.dev.vars`)
+# In production, set these using `npx wrangler secret put <NAME>`
+
+SETUP_TOKEN=replace-with-random-32-byte-token
+JWT_SECRET=replace-with-random-32-byte-base64-secret
+# 32-byte base64-encoded AES-256 key used to encrypt the 2FA TOTP secret at rest
+SERVER_ENC_KEY=replace-with-32-byte-base64-key
+
+# Google Service Account credentials (for STORAGE_MODE=google-sheets)
+GOOGLE_SERVICE_ACCOUNT_EMAIL=hugo-pass-bot@your-project.iam.gserviceaccount.com
+GOOGLE_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n"
+GOOGLE_SPREADSHEET_ID=your-google-spreadsheet-id

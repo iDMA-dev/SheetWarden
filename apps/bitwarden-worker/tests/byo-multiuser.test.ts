@@ -1,0 +1,569 @@
+import { describe, expect, it } from 'vitest';
+import {
+  bytesToBase64,
+  generateTotpCode,
+  randomBytes,
+} from '@hugo-pass/crypto-core';
+import {
+  MemoryKVStore,
+  createBitwardenApp,
+  type BitwardenWorkerEnv,
+} from '../src/index.js';
+
+interface FakeDriveState {
+  folders: Map<string, { id: string; name: string; parents?: string[] }>;
+  sheets: Map<
+    string,
+    {
+      id: string;
+      name: string;
+      parents?: string[];
+      tabs: Map<string, { sheetId: number; rows: string[][] }>;
+    }
+  >;
+  revokedTokens: string[];
+}
+
+function createMockGoogleFetch(state: FakeDriveState): typeof fetch {
+  let idSeq = 1;
+  let sheetTabIdSeq = 10;
+
+  return async (input, init) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = init?.method ?? 'GET';
+    const bodyStr = typeof init?.body === 'string' ? init.body : '';
+    const authHeader =
+      init?.headers instanceof Headers
+        ? init.headers.get('Authorization')
+        : (init?.headers as Record<string, string> | undefined)?.Authorization;
+
+    // 1. OAuth Token Exchange & Refresh
+    if (url === 'https://oauth2.googleapis.com/token') {
+      const params = new URLSearchParams(bodyStr);
+      const grantType = params.get('grant_type');
+      if (grantType === 'authorization_code') {
+        const code = params.get('code') ?? '';
+        // code encodes the mock user ("alice" or "bob")
+        return new Response(
+          JSON.stringify({
+            access_token: `at_${code}`,
+            refresh_token: `rt_${code}`,
+            expires_in: 3600,
+          }),
+          { status: 200 },
+        );
+      }
+      if (grantType === 'refresh_token') {
+        const rt = params.get('refresh_token') ?? '';
+        const who = rt.replace(/^rt_/, '');
+        return new Response(
+          JSON.stringify({
+            access_token: `at_${who}`,
+            expires_in: 3600,
+          }),
+          { status: 200 },
+        );
+      }
+    }
+
+    if (url === 'https://openidconnect.googleapis.com/v1/userinfo') {
+      const who = (authHeader ?? '').replace('Bearer at_', '');
+      return new Response(
+        JSON.stringify({
+          email: `${who}@gmail.com`,
+          email_verified: true,
+        }),
+        { status: 200 },
+      );
+    }
+
+    if (url === 'https://oauth2.googleapis.com/revoke') {
+      const params = new URLSearchParams(bodyStr);
+      state.revokedTokens.push(params.get('token') ?? '');
+      return new Response('{}', { status: 200 });
+    }
+
+    // 2. Google Drive API v3
+    if (url.startsWith('https://www.googleapis.com/drive/v3/files')) {
+      const parsed = new URL(url);
+      if (method === 'GET' && parsed.pathname === '/drive/v3/files') {
+        const q = parsed.searchParams.get('q') ?? '';
+        if (q.includes('folder')) {
+          return new Response(
+            JSON.stringify({
+              files: Array.from(state.folders.values()).map((f) => ({
+                id: f.id,
+                name: f.name,
+                mimeType: 'application/vnd.google-apps.folder',
+              })),
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            files: Array.from(state.sheets.values()).map((s) => ({
+              id: s.id,
+              name: s.name,
+              mimeType: 'application/vnd.google-apps.spreadsheet',
+              parents: s.parents,
+            })),
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (method === 'GET') {
+        const fileId = decodeURIComponent(parsed.pathname.split('/').pop() ?? '');
+        const folder = state.folders.get(fileId);
+        if (folder) {
+          return new Response(
+            JSON.stringify({
+              id: folder.id,
+              name: folder.name,
+              mimeType: 'application/vnd.google-apps.folder',
+            }),
+            { status: 200 },
+          );
+        }
+        const sheet = state.sheets.get(fileId);
+        if (sheet) {
+          return new Response(
+            JSON.stringify({
+              id: sheet.id,
+              name: sheet.name,
+              mimeType: 'application/vnd.google-apps.spreadsheet',
+              parents: sheet.parents,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ error: 'Not found' }), { status: 404 });
+      }
+
+      if (method === 'POST') {
+        const body = JSON.parse(bodyStr) as {
+          name: string;
+          mimeType: string;
+          parents?: string[];
+        };
+        if (body.mimeType === 'application/vnd.google-apps.folder') {
+          const id = `fld_${idSeq++}`;
+          state.folders.set(id, { id, name: body.name, parents: body.parents });
+          return new Response(
+            JSON.stringify({ id, name: body.name, mimeType: body.mimeType }),
+            { status: 200 },
+          );
+        }
+        const id = `sht_${idSeq++}`;
+        state.sheets.set(id, {
+          id,
+          name: body.name,
+          parents: body.parents,
+          tabs: new Map(),
+        });
+        return new Response(
+          JSON.stringify({
+            id,
+            name: body.name,
+            mimeType: body.mimeType,
+            parents: body.parents,
+          }),
+          { status: 200 },
+        );
+      }
+    }
+
+    // 3. Google Sheets API v4
+    if (url.startsWith('https://sheets.googleapis.com/v4/spreadsheets/')) {
+      const parsed = new URL(url);
+      const rest = parsed.pathname.replace('/v4/spreadsheets/', '');
+      const [rawSheetIdEnc, ...subParts] = rest.split('/');
+      const sheetId = decodeURIComponent(rawSheetIdEnc!.replace(/:batchUpdate$/, ''));
+      const subPath = subParts.join('/');
+      const sheet = state.sheets.get(sheetId);
+      if (!sheet) {
+        return new Response(JSON.stringify({ error: 'Spreadsheet not found' }), {
+          status: 404,
+        });
+      }
+
+      if (method === 'GET' && !subPath) {
+        return new Response(
+          JSON.stringify({
+            sheets: Array.from(sheet.tabs.entries()).map(([title, t]) => ({
+              properties: { sheetId: t.sheetId, title },
+            })),
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (method === 'POST' && rawSheetIdEnc!.endsWith(':batchUpdate')) {
+        const targetSheet = sheet;
+        const body = JSON.parse(bodyStr) as {
+          requests: Array<{
+            addSheet?: { properties: { title: string } };
+            deleteDimension?: {
+              range: { sheetId: number; startIndex: number; endIndex: number };
+            };
+          }>;
+        };
+        for (const r of body.requests) {
+          if (r.addSheet) {
+            targetSheet.tabs.set(r.addSheet.properties.title, {
+              sheetId: sheetTabIdSeq++,
+              rows: [],
+            });
+          }
+          if (r.deleteDimension) {
+            const tab = Array.from(targetSheet.tabs.values()).find(
+              (t) => t.sheetId === r.deleteDimension!.range.sheetId,
+            );
+            if (tab) {
+              tab.rows.splice(
+                r.deleteDimension.range.startIndex,
+                r.deleteDimension.range.endIndex - r.deleteDimension.range.startIndex,
+              );
+            }
+          }
+        }
+        return new Response('{}', { status: 200 });
+      }
+
+      if (subPath.startsWith('values/')) {
+        const rangeEnc = subPath.replace(/^values\//, '').replace(/:append$/, '');
+        const range = decodeURIComponent(rangeEnc);
+        const [tabName, cellRange] = range.split('!');
+        const tab = sheet.tabs.get(tabName!) ?? {
+          sheetId: sheetTabIdSeq++,
+          rows: [],
+        };
+        sheet.tabs.set(tabName!, tab);
+
+        if (method === 'GET') {
+          const startRow = cellRange?.includes('A2') ? 1 : 0;
+          const endRow = cellRange?.endsWith('1') ? 1 : tab.rows.length;
+          return new Response(
+            JSON.stringify({ values: tab.rows.slice(startRow, endRow) }),
+            { status: 200 },
+          );
+        }
+
+        if (method === 'PUT') {
+          const body = JSON.parse(bodyStr) as { values: string[][] };
+          const rowMatch = cellRange?.match(/A(\d+)/);
+          const startIdx = rowMatch ? Number(rowMatch[1]) - 1 : 0;
+          body.values.forEach((rowVals, i) => {
+            tab.rows[startIdx + i] = rowVals;
+          });
+          return new Response('{}', { status: 200 });
+        }
+
+        if (method === 'POST' && subPath.endsWith(':append')) {
+          const body = JSON.parse(bodyStr) as { values: string[][] };
+          tab.rows.push(...body.values);
+          return new Response('{}', { status: 200 });
+        }
+      }
+    }
+
+    return new Response(JSON.stringify({ error: `Unhandled mock URL: ${url}` }), {
+      status: 500,
+    });
+  };
+}
+
+function extractCookieValue(setCookieHeader: string | null, name: string): string {
+  if (!setCookieHeader) return '';
+  const match = setCookieHeader.match(new RegExp(`${name}=([^;]+)`));
+  return match ? `${name}=${match[1]}` : '';
+}
+
+describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
+  it('lets each user connect their own Google Drive folder/sheet and isolates Bitwarden vaults strictly', async () => {
+    const driveState: FakeDriveState = {
+      folders: new Map([['fld_existing', { id: 'fld_existing', name: 'ExistingFolder' }]]),
+      sheets: new Map([
+        [
+          'sht_bob_existing',
+          {
+            id: 'sht_bob_existing',
+            name: 'Bob_Existing_Sheet',
+            parents: ['fld_existing'],
+            tabs: new Map(),
+          },
+        ],
+      ]),
+      revokedTokens: [],
+    };
+
+    const kv = new MemoryKVStore();
+    const env: BitwardenWorkerEnv = {
+      BW_KV: kv,
+      JWT_SECRET: 'multi-user-jwt-secret-at-least-32-chars',
+      SERVER_ENC_KEY: bytesToBase64(randomBytes(32)),
+      STORAGE_MODE: 'byo-google-sheets',
+      ENCRYPT_SHEET_AT_REST: 'true',
+      GOOGLE_OAUTH_CLIENT_ID: 'mock-client-id',
+      GOOGLE_OAUTH_CLIENT_SECRET: 'mock-client-secret',
+    };
+
+    const app = createBitwardenApp({
+      kvFactory: () => kv,
+      googleFetchImpl: createMockGoogleFetch(driveState),
+    });
+
+    const req = (path: string, init: RequestInit = {}) => {
+      const headers = new Headers(init.headers);
+      if (!headers.has('CF-Connecting-IP')) {
+        headers.set('CF-Connecting-IP', '203.0.113.88');
+      }
+      return app.request(`https://bw.hugo.test${path}`, { ...init, headers }, env);
+    };
+
+    // 0. Root "/" serves the Vietnamese Web Portal HTML
+    const home = await req('/');
+    expect(home.status).toBe(200);
+    expect(await home.text()).toContain('SheetWarden — BYO Google Sheet Vault');
+
+    // Unconnected user cannot register yet
+    const unconnectedReg = await req(
+      '/identity/accounts/register/send-verification-email',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'charlie@gmail.com' }),
+      },
+    );
+    expect(unconnectedReg.status).toBe(400);
+    const unconnectedErr = (await unconnectedReg.json()) as { message: string };
+    expect(unconnectedErr.message).toContain('connect your Google Sheet first');
+
+    // Helper: OAuth login on Web Portal for a given user ("alice" or "bob")
+    async function portalLogin(who: string): Promise<string> {
+      const start = await req('/portal/auth/google');
+      expect(start.status).toBe(302);
+      const loc = new URL(start.headers.get('Location')!);
+      const state = loc.searchParams.get('state')!;
+      expect(state).toBeTruthy();
+
+      const cb = await req(
+        `/portal/auth/google/callback?code=${encodeURIComponent(who)}&state=${encodeURIComponent(state)}`,
+      );
+      expect(cb.status).toBe(302);
+      const cookie = extractCookieValue(cb.headers.get('Set-Cookie'), 'hugo_portal_sid');
+      expect(cookie).toBeTruthy();
+      return cookie;
+    }
+
+    // 1. Alice logs in via Google OAuth & creates her own Folder + Sheet
+    const aliceCookie = await portalLogin('alice');
+    const aliceCreate = await req('/portal/api/drive/create-vault', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({
+        folderName: 'Alice_Vault_Folder',
+        sheetName: 'Alice_Passwords',
+      }),
+    });
+    expect(aliceCreate.status).toBe(200);
+    const aliceBind = (await aliceCreate.json()) as {
+      binding: { spreadsheetId: string; folderName: string };
+    };
+    expect(aliceBind.binding.folderName).toBe('Alice_Vault_Folder');
+
+    // Verify /portal/api/me never leaks encryptedRefreshToken
+    const aliceMe = await req('/portal/api/me', { headers: { Cookie: aliceCookie } });
+    const aliceMeJson = await aliceMe.text();
+    expect(aliceMeJson).not.toContain('encryptedRefreshToken');
+    expect(aliceMeJson).not.toContain('rt_alice');
+
+    // 2. Bob logs in via Google OAuth & selects his existing Sheet inside ExistingFolder
+    const bobCookie = await portalLogin('bob');
+    const bobSelect = await req('/portal/api/drive/select-sheet', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: bobCookie },
+      body: JSON.stringify({ spreadsheetId: 'sht_bob_existing' }),
+    });
+    expect(bobSelect.status).toBe(200);
+    const bobBind = (await bobSelect.json()) as {
+      binding: { spreadsheetId: string; folderName: string };
+    };
+    expect(bobBind.binding.spreadsheetId).toBe('sht_bob_existing');
+    expect(bobBind.binding.folderName).toBe('ExistingFolder');
+
+    // 3. Helper: register & login a Bitwarden account for a connected user
+    async function bwRegisterAndLogin(email: string, passwordHash: string) {
+      const vRes = await req('/identity/accounts/register/send-verification-email', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+      });
+      expect(vRes.status).toBe(200);
+      const token = (await vRes.json()) as string;
+
+      const rRes = await req('/identity/accounts/register/finish', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email,
+          masterPasswordHash: passwordHash,
+          userSymmetricKey: `2.${email}_key`,
+          emailVerificationToken: token,
+          kdf: 0,
+          kdfIterations: 600000,
+        }),
+      });
+      expect(rRes.status).toBe(200);
+
+      const loginRes = await req('/identity/connect/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'password',
+          username: email,
+          password: passwordHash,
+          deviceIdentifier: `dev_${email}`,
+          deviceName: `Browser ${email}`,
+        }).toString(),
+      });
+      expect(loginRes.status).toBe(200);
+      return (await loginRes.json()) as { access_token: string };
+    }
+
+    const aliceHash = bytesToBase64(randomBytes(32));
+    const bobHash = bytesToBase64(randomBytes(32));
+    const aliceBw = await bwRegisterAndLogin('alice@gmail.com', aliceHash);
+    const bobBw = await bwRegisterAndLogin('bob@gmail.com', bobHash);
+
+    // 4. Alice creates a folder & cipher in HER Sheet; Bob creates a cipher in HIS Sheet
+    const aliceFolderRes = await req('/api/folders', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${aliceBw.access_token}`,
+      },
+      body: JSON.stringify({ name: '2.alice_folder' }),
+    });
+    const aliceFolder = (await aliceFolderRes.json()) as { id: string };
+
+    const aliceCipherRes = await req('/api/ciphers', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${aliceBw.access_token}`,
+      },
+      body: JSON.stringify({
+        type: 1,
+        folderId: aliceFolder.id,
+        name: '2.alice_bank',
+        login: { password: '2.alice_secret_pw' },
+      }),
+    });
+    const aliceCipher = (await aliceCipherRes.json()) as { id: string };
+
+    await req('/api/ciphers', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bobBw.access_token}`,
+      },
+      body: JSON.stringify({
+        type: 1,
+        name: '2.bob_github',
+        login: { password: '2.bob_secret_pw' },
+      }),
+    });
+
+    // Verify Alice's Google Sheet ONLY has Alice's cipher; Bob's Sheet ONLY has Bob's cipher!
+    const aliceSheet = driveState.sheets.get(aliceBind.binding.spreadsheetId)!;
+    const bobSheet = driveState.sheets.get('sht_bob_existing')!;
+    expect(aliceSheet.tabs.get('BW_Ciphers')!.rows).toHaveLength(2); // header + 1 cipher
+    expect(bobSheet.tabs.get('BW_Ciphers')!.rows).toHaveLength(2); // header + 1 cipher
+    expect(JSON.stringify(aliceSheet.tabs.get('BW_Ciphers')!.rows)).not.toContain(
+      '2.alice_secret_pw',
+    );
+
+    // 5. Cross-user isolation: Bob CANNOT see, read, edit, or delete Alice's cipher/folder
+    const bobSync = (await (
+      await req('/api/sync', {
+        headers: { Authorization: `Bearer ${bobBw.access_token}` },
+      })
+    ).json()) as { ciphers: Array<{ id: string }>; folders: unknown[] };
+    expect(bobSync.ciphers).toHaveLength(1);
+    expect(bobSync.ciphers[0]!.id).not.toBe(aliceCipher.id);
+    expect(bobSync.folders).toHaveLength(0);
+
+    const bobReadAlice = await req(`/api/ciphers/${aliceCipher.id}`, {
+      headers: { Authorization: `Bearer ${bobBw.access_token}` },
+    });
+    expect(bobReadAlice.status).toBe(404);
+
+    const bobDelAlice = await req(`/api/ciphers/${aliceCipher.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${bobBw.access_token}` },
+    });
+    expect(bobDelAlice.status).toBe(404);
+
+    // 6. Alice enables 2FA; Bob continues logging in without 2FA
+    const t0 = Date.now();
+    const realNow = Date.now;
+    Date.now = () => t0;
+    try {
+      const get2fa = await req('/api/two-factor/get-authenticator', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${aliceBw.access_token}`,
+        },
+        body: JSON.stringify({ masterPasswordHash: aliceHash }),
+      });
+      const { key: aliceTotp } = (await get2fa.json()) as { key: string };
+      await req('/api/two-factor/authenticator', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${aliceBw.access_token}`,
+        },
+        body: JSON.stringify({
+          masterPasswordHash: aliceHash,
+          key: aliceTotp,
+          token: generateTotpCode(aliceTotp, { timestampMs: t0 }).code,
+        }),
+      });
+
+      const bobLoginAgain = await req('/identity/connect/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'password',
+          username: 'bob@gmail.com',
+          password: bobHash,
+          deviceIdentifier: 'dev_bob2',
+        }).toString(),
+      });
+      expect(bobLoginAgain.status).toBe(200);
+    } finally {
+      Date.now = realNow;
+    }
+
+    // 7. Alice disconnects her Google Sheet -> her binding & token removed, Bob unaffected
+    const disc = await req('/portal/api/disconnect', {
+      method: 'POST',
+      headers: { Cookie: aliceCookie },
+    });
+    expect(disc.status).toBe(200);
+    expect(driveState.revokedTokens).toContain('rt_alice');
+
+    const aliceSyncAfterDisc = await req('/api/sync', {
+      headers: { Authorization: `Bearer ${aliceBw.access_token}` },
+    });
+    expect(aliceSyncAfterDisc.status).toBe(401);
+
+    const bobSyncAfterAliceDisc = await req('/api/sync', {
+      headers: { Authorization: `Bearer ${bobBw.access_token}` },
+    });
+    expect(bobSyncAfterAliceDisc.status).toBe(200);
+  });
+});

@@ -1,0 +1,546 @@
+import type { Context, Hono } from 'hono';
+import {
+  decryptAtRest,
+  encryptAtRest,
+  generateRandomToken,
+} from '../security/crypto.js';
+import {
+  DRIVE_SHEET_MIME,
+  buildGoogleAuthUrl,
+  createDriveFolder,
+  createDriveSpreadsheet,
+  exchangeGoogleAuthCode,
+  getDriveFileMetadata,
+  listDriveFolders,
+  listDriveSpreadsheets,
+  refreshGoogleAccessToken,
+  revokeGoogleToken,
+} from '../storage/google-drive.js';
+import { GoogleSheetsBitwardenAdapter } from '../storage/google-sheets.js';
+import type {
+  BitwardenWorkerEnv,
+  KVStore,
+  PortalSessionRecord,
+  UserStorageBinding,
+} from '../types.js';
+import { renderPortalHtml } from './ui.js';
+
+const PORTAL_COOKIE_NAME = 'hugo_portal_sid';
+const PORTAL_SESSION_TTL_SEC = 3600;
+const OAUTH_STATE_TTL_SEC = 600;
+
+export function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (key) {
+      try {
+        out[key] = decodeURIComponent(val);
+      } catch {
+        out[key] = val;
+      }
+    }
+  }
+  return out;
+}
+
+export function isEmailAllowedForPortal(
+  email: string,
+  env: BitwardenWorkerEnv,
+): boolean {
+  const raw = (env.ALLOWED_EMAILS || env.ALLOWED_EMAIL || '').trim().toLowerCase();
+  if (!raw) return true;
+  const list = raw
+    .split(',')
+    .map((e) => e.trim())
+    .filter(Boolean);
+  if (list.length === 0) return true;
+  return list.includes(email.trim().toLowerCase());
+}
+
+function buildCookieHeader(value: string, maxAge: number, isHttps: boolean): string {
+  const parts = [
+    `${PORTAL_COOKIE_NAME}=${encodeURIComponent(value)}`,
+    'HttpOnly',
+    'SameSite=Lax',
+    'Path=/',
+    `Max-Age=${maxAge}`,
+  ];
+  if (isHttps) {
+    parts.push('Secure');
+  }
+  return parts.join('; ');
+}
+
+function oauthRefreshAad(email: string): string {
+  return `hugo-bw:oauth-rt:v1:${email}`;
+}
+
+export async function getUserStorageBinding(
+  kv: KVStore,
+  email: string,
+): Promise<UserStorageBinding | null> {
+  const raw = await kv.get(`bw:binding:email:${email.trim().toLowerCase()}`);
+  if (!raw) return null;
+  return JSON.parse(raw) as UserStorageBinding;
+}
+
+export async function saveUserStorageBinding(
+  kv: KVStore,
+  binding: UserStorageBinding,
+): Promise<void> {
+  const normalized = binding.email.trim().toLowerCase();
+  await kv.put(
+    `bw:binding:email:${normalized}`,
+    JSON.stringify({ ...binding, email: normalized }),
+  );
+  if (binding.userId) {
+    await kv.put(`bw:binding:uid:${binding.userId}`, normalized);
+  }
+}
+
+export async function resolveEmailByUserId(
+  kv: KVStore,
+  userId: string,
+): Promise<string | null> {
+  return kv.get(`bw:binding:uid:${userId}`);
+}
+
+export function registerPortalRoutes<
+  Env extends {
+    Bindings: BitwardenWorkerEnv;
+    Variables: { kv: KVStore };
+  },
+>(
+  app: Hono<Env>,
+  options: { fetchImpl?: typeof fetch } = {},
+) {
+  const fetchFn = options.fetchImpl ?? fetch;
+
+  async function requirePortalSession(
+    c: Context<Env>,
+  ): Promise<{ session: PortalSessionRecord; accessToken: string } | Response> {
+    const cookies = parseCookieHeader(c.req.header('Cookie'));
+    const sid = cookies[PORTAL_COOKIE_NAME];
+    if (!sid) {
+      return c.json({ error: 'Not authenticated' }, 401);
+    }
+    const kv = c.get('kv');
+    const raw = await kv.get(`bw:portal:sid:${sid}`);
+    if (!raw) {
+      return c.json({ error: 'Portal session expired' }, 401);
+    }
+    const session = JSON.parse(raw) as PortalSessionRecord;
+    const refreshToken = await decryptAtRest(
+      c.env.SERVER_ENC_KEY,
+      session.encryptedRefreshToken,
+      oauthRefreshAad(session.email),
+    );
+    const clientId = c.env.GOOGLE_OAUTH_CLIENT_ID ?? '';
+    const clientSecret = c.env.GOOGLE_OAUTH_CLIENT_SECRET ?? '';
+    const tokenRes = await refreshGoogleAccessToken({
+      refreshToken,
+      clientId,
+      clientSecret,
+      fetchImpl: fetchFn,
+    });
+    return { session, accessToken: tokenRes.accessToken };
+  }
+
+  app.get('/', (c) => {
+    c.header('Content-Type', 'text/html; charset=utf-8');
+    c.header('X-Frame-Options', 'DENY');
+    c.header('Referrer-Policy', 'no-referrer');
+    return c.body(renderPortalHtml());
+  });
+
+  app.get('/portal/auth/google', async (c) => {
+    const clientId = c.env.GOOGLE_OAUTH_CLIENT_ID;
+    const clientSecret = c.env.GOOGLE_OAUTH_CLIENT_SECRET;
+    if (!clientId || !clientSecret) {
+      return c.redirect(
+        '/?error=' +
+          encodeURIComponent(
+            'Server chưa cấu hình GOOGLE_OAUTH_CLIENT_ID / GOOGLE_OAUTH_CLIENT_SECRET.',
+          ),
+      );
+    }
+
+    const kv = c.get('kv');
+    const state = generateRandomToken(24);
+    await kv.put(`bw:oauth:state:${state}`, '1', {
+      expirationTtl: OAUTH_STATE_TTL_SEC,
+    });
+
+    const url = new URL(c.req.url);
+    const redirectUri = `${url.protocol}//${url.host}/portal/auth/google/callback`;
+    return c.redirect(buildGoogleAuthUrl({ clientId, redirectUri, state }));
+  });
+
+  app.get('/portal/auth/google/callback', async (c) => {
+    const code = c.req.query('code');
+    const state = c.req.query('state');
+    const oauthErr = c.req.query('error');
+    if (oauthErr) {
+      return c.redirect('/?error=' + encodeURIComponent(`Google OAuth error: ${oauthErr}`));
+    }
+    if (!code || !state) {
+      return c.redirect('/?error=' + encodeURIComponent('Thiếu code hoặc state OAuth.'));
+    }
+
+    const kv = c.get('kv');
+    const stateKey = `bw:oauth:state:${state}`;
+    const validState = await kv.get(stateKey);
+    if (!validState) {
+      return c.redirect('/?error=' + encodeURIComponent('OAuth state không hợp lệ hoặc đã hết hạn.'));
+    }
+    await kv.delete(stateKey);
+
+    const clientId = c.env.GOOGLE_OAUTH_CLIENT_ID ?? '';
+    const clientSecret = c.env.GOOGLE_OAUTH_CLIENT_SECRET ?? '';
+    const reqUrl = new URL(c.req.url);
+    const redirectUri = `${reqUrl.protocol}//${reqUrl.host}/portal/auth/google/callback`;
+
+    let exchanged: Awaited<ReturnType<typeof exchangeGoogleAuthCode>>;
+    try {
+      exchanged = await exchangeGoogleAuthCode({
+        code,
+        redirectUri,
+        clientId,
+        clientSecret,
+        fetchImpl: fetchFn,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'OAuth exchange failed';
+      return c.redirect('/?error=' + encodeURIComponent(msg));
+    }
+
+    if (!isEmailAllowedForPortal(exchanged.email, c.env)) {
+      return c.redirect(
+        '/?error=' + encodeURIComponent('Email này không nằm trong danh sách được phép truy cập.'),
+      );
+    }
+
+    const existingBinding = await getUserStorageBinding(kv, exchanged.email);
+    let encryptedRefreshToken = existingBinding?.encryptedRefreshToken;
+    if (exchanged.refreshToken) {
+      encryptedRefreshToken = await encryptAtRest(
+        c.env.SERVER_ENC_KEY,
+        exchanged.refreshToken,
+        oauthRefreshAad(exchanged.email),
+      );
+    }
+
+    if (!encryptedRefreshToken) {
+      return c.redirect(
+        '/?error=' +
+          encodeURIComponent(
+            'Google không cấp refresh_token. Hãy thu hồi quyền app trong Google Account rồi đăng nhập lại.',
+          ),
+      );
+    }
+
+    // Update stored binding's refresh token if user re-authenticated
+    if (existingBinding && exchanged.refreshToken) {
+      await saveUserStorageBinding(kv, {
+        ...existingBinding,
+        encryptedRefreshToken,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
+    const sid = generateRandomToken(24);
+    const now = Date.now();
+    const session: PortalSessionRecord = {
+      sessionId: sid,
+      email: exchanged.email,
+      encryptedRefreshToken,
+      createdAt: now,
+      expiresAt: now + PORTAL_SESSION_TTL_SEC * 1000,
+    };
+    await kv.put(`bw:portal:sid:${sid}`, JSON.stringify(session), {
+      expirationTtl: PORTAL_SESSION_TTL_SEC,
+    });
+
+    c.header(
+      'Set-Cookie',
+      buildCookieHeader(sid, PORTAL_SESSION_TTL_SEC, reqUrl.protocol === 'https:'),
+    );
+    return c.redirect('/');
+  });
+
+  app.get('/portal/api/me', async (c) => {
+    const cookies = parseCookieHeader(c.req.header('Cookie'));
+    const sid = cookies[PORTAL_COOKIE_NAME];
+    if (!sid) {
+      return c.json({ authenticated: false });
+    }
+    const kv = c.get('kv');
+    const raw = await kv.get(`bw:portal:sid:${sid}`);
+    if (!raw) {
+      return c.json({ authenticated: false });
+    }
+    const session = JSON.parse(raw) as PortalSessionRecord;
+    const binding = await getUserStorageBinding(kv, session.email);
+
+    // Strip encryptedRefreshToken before returning to frontend!
+    const safeBinding = binding
+      ? {
+          email: binding.email,
+          userId: binding.userId,
+          provider: binding.provider,
+          spreadsheetId: binding.spreadsheetId,
+          spreadsheetName: binding.spreadsheetName,
+          folderId: binding.folderId,
+          folderName: binding.folderName,
+          createdAt: binding.createdAt,
+          updatedAt: binding.updatedAt,
+        }
+      : null;
+
+    return c.json({
+      authenticated: true,
+      email: session.email,
+      binding: safeBinding,
+      pickerConfig: {
+        enabled: Boolean(c.env.GOOGLE_PICKER_API_KEY && c.env.GOOGLE_OAUTH_CLIENT_ID),
+        apiKey: c.env.GOOGLE_PICKER_API_KEY || undefined,
+        clientId: c.env.GOOGLE_OAUTH_CLIENT_ID || undefined,
+        appId: c.env.GOOGLE_APP_ID || undefined,
+      },
+    });
+  });
+
+  app.get('/portal/api/drive/folders', async (c) => {
+    const auth = await requirePortalSession(c);
+    if (auth instanceof Response) return auth;
+    const folders = await listDriveFolders(auth.accessToken, fetchFn);
+    return c.json({ folders });
+  });
+
+  app.get('/portal/api/drive/sheets', async (c) => {
+    const auth = await requirePortalSession(c);
+    if (auth instanceof Response) return auth;
+    const sheets = await listDriveSpreadsheets(auth.accessToken, fetchFn);
+    return c.json({ sheets });
+  });
+
+  app.post('/portal/api/drive/create-vault', async (c) => {
+    const auth = await requirePortalSession(c);
+    if (auth instanceof Response) return auth;
+    const kv = c.get('kv');
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      folderId?: string;
+      folderName?: string;
+      sheetName?: string;
+    };
+
+    let targetFolderId = body.folderId?.trim() || undefined;
+    let targetFolderName: string | undefined;
+
+    if (targetFolderId) {
+      const folderMeta = await getDriveFileMetadata(
+        auth.accessToken,
+        targetFolderId,
+        fetchFn,
+      );
+      targetFolderName = folderMeta.name;
+    } else if (body.folderName?.trim()) {
+      const createdFolder = await createDriveFolder(
+        auth.accessToken,
+        body.folderName.trim(),
+        undefined,
+        fetchFn,
+      );
+      targetFolderId = createdFolder.id;
+      targetFolderName = createdFolder.name;
+    }
+
+    const sheetTitle = body.sheetName?.trim() || 'Bitwarden_Vault';
+    const createdSheet = await createDriveSpreadsheet(
+      auth.accessToken,
+      sheetTitle,
+      targetFolderId,
+      fetchFn,
+    );
+
+    const refreshToken = await decryptAtRest(
+      c.env.SERVER_ENC_KEY,
+      auth.session.encryptedRefreshToken,
+      oauthRefreshAad(auth.session.email),
+    );
+    const encKey =
+      c.env.ENCRYPT_SHEET_AT_REST !== 'false' ? c.env.SERVER_ENC_KEY : undefined;
+
+    const adapter = new GoogleSheetsBitwardenAdapter({
+      authMode: 'oauth-refresh',
+      oauthClientId: c.env.GOOGLE_OAUTH_CLIENT_ID ?? '',
+      oauthClientSecret: c.env.GOOGLE_OAUTH_CLIENT_SECRET ?? '',
+      refreshToken,
+      userEmail: auth.session.email,
+      spreadsheetId: createdSheet.id,
+      kv,
+      serverEncKey: encKey,
+      fetchImpl: fetchFn,
+    });
+    await adapter.ensureSchema();
+
+    const existing = await getUserStorageBinding(kv, auth.session.email);
+    const nowIso = new Date().toISOString();
+    const binding: UserStorageBinding = {
+      email: auth.session.email,
+      userId: existing?.userId,
+      provider: 'google-oauth',
+      spreadsheetId: createdSheet.id,
+      spreadsheetName: createdSheet.name,
+      folderId: targetFolderId,
+      folderName: targetFolderName,
+      encryptedRefreshToken: auth.session.encryptedRefreshToken,
+      createdAt: existing?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+    };
+    await saveUserStorageBinding(kv, binding);
+
+    return c.json({
+      ok: true,
+      binding: {
+        email: binding.email,
+        spreadsheetId: binding.spreadsheetId,
+        spreadsheetName: binding.spreadsheetName,
+        folderId: binding.folderId,
+        folderName: binding.folderName,
+      },
+    });
+  });
+
+  app.post('/portal/api/drive/select-sheet', async (c) => {
+    const auth = await requirePortalSession(c);
+    if (auth instanceof Response) return auth;
+    const kv = c.get('kv');
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      spreadsheetId?: string;
+    };
+    const spreadsheetId = body.spreadsheetId?.trim();
+    if (!spreadsheetId) {
+      return c.json({ error: 'spreadsheetId is required' }, 400);
+    }
+
+    const meta = await getDriveFileMetadata(auth.accessToken, spreadsheetId, fetchFn);
+    if (meta.mimeType !== DRIVE_SHEET_MIME) {
+      return c.json({ error: 'Selected file is not a Google Spreadsheet' }, 400);
+    }
+
+    let folderId: string | undefined;
+    let folderName: string | undefined;
+    if (meta.parents && meta.parents.length > 0) {
+      folderId = meta.parents[0];
+      try {
+        const parentMeta = await getDriveFileMetadata(
+          auth.accessToken,
+          folderId!,
+          fetchFn,
+        );
+        folderName = parentMeta.name;
+      } catch {
+        // Parent folder metadata may not be shared under drive.file scope
+      }
+    }
+
+    const refreshToken = await decryptAtRest(
+      c.env.SERVER_ENC_KEY,
+      auth.session.encryptedRefreshToken,
+      oauthRefreshAad(auth.session.email),
+    );
+    const encKey =
+      c.env.ENCRYPT_SHEET_AT_REST !== 'false' ? c.env.SERVER_ENC_KEY : undefined;
+
+    const adapter = new GoogleSheetsBitwardenAdapter({
+      authMode: 'oauth-refresh',
+      oauthClientId: c.env.GOOGLE_OAUTH_CLIENT_ID ?? '',
+      oauthClientSecret: c.env.GOOGLE_OAUTH_CLIENT_SECRET ?? '',
+      refreshToken,
+      userEmail: auth.session.email,
+      spreadsheetId: meta.id,
+      kv,
+      serverEncKey: encKey,
+      fetchImpl: fetchFn,
+    });
+    await adapter.ensureSchema();
+
+    const existing = await getUserStorageBinding(kv, auth.session.email);
+    const nowIso = new Date().toISOString();
+    const binding: UserStorageBinding = {
+      email: auth.session.email,
+      userId: existing?.userId,
+      provider: 'google-oauth',
+      spreadsheetId: meta.id,
+      spreadsheetName: meta.name,
+      folderId,
+      folderName,
+      encryptedRefreshToken: auth.session.encryptedRefreshToken,
+      createdAt: existing?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+    };
+    await saveUserStorageBinding(kv, binding);
+
+    return c.json({
+      ok: true,
+      binding: {
+        email: binding.email,
+        spreadsheetId: binding.spreadsheetId,
+        spreadsheetName: binding.spreadsheetName,
+        folderId: binding.folderId,
+        folderName: binding.folderName,
+      },
+    });
+  });
+
+  app.post('/portal/api/disconnect', async (c) => {
+    const cookies = parseCookieHeader(c.req.header('Cookie'));
+    const sid = cookies[PORTAL_COOKIE_NAME];
+    const kv = c.get('kv');
+    if (sid) {
+      const raw = await kv.get(`bw:portal:sid:${sid}`);
+      if (raw) {
+        const session = JSON.parse(raw) as PortalSessionRecord;
+        const binding = await getUserStorageBinding(kv, session.email);
+        try {
+          const rt = await decryptAtRest(
+            c.env.SERVER_ENC_KEY,
+            session.encryptedRefreshToken,
+            oauthRefreshAad(session.email),
+          );
+          await revokeGoogleToken(rt, fetchFn);
+        } catch {
+          // ignore revoke failures
+        }
+        await kv.delete(`bw:binding:email:${session.email}`);
+        if (binding?.userId) {
+          await kv.delete(`bw:binding:uid:${binding.userId}`);
+        }
+        await kv.delete(`bw:google:at:${session.email}`);
+      }
+      await kv.delete(`bw:portal:sid:${sid}`);
+    }
+    const reqUrl = new URL(c.req.url);
+    c.header('Set-Cookie', buildCookieHeader('', 0, reqUrl.protocol === 'https:'));
+    return c.json({ ok: true });
+  });
+
+  app.post('/portal/api/logout', async (c) => {
+    const cookies = parseCookieHeader(c.req.header('Cookie'));
+    const sid = cookies[PORTAL_COOKIE_NAME];
+    if (sid) {
+      await c.get('kv').delete(`bw:portal:sid:${sid}`);
+    }
+    const reqUrl = new URL(c.req.url);
+    c.header('Set-Cookie', buildCookieHeader('', 0, reqUrl.protocol === 'https:'));
+    return c.json({ ok: true });
+  });
+}

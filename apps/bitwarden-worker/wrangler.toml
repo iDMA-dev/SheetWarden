@@ -1,0 +1,31 @@
+name = "sheetwarden"
+main = "src/index.ts"
+compatibility_date = "2024-12-01"
+
+# Copy this file to `wrangler.local.toml` (gitignored) for production deployment
+# so your personal Cloudflare `account_id` and D1 `database_id` are never committed.
+
+[vars]
+# Supported modes: "byo-google-sheets" (multi-user BYO Drive), "google-sheets" (single/shared Service Account), "memory"
+STORAGE_MODE = "byo-google-sheets"
+ENCRYPT_SHEET_AT_REST = "true"
+# Optional comma-separated email allowlist (empty = open to any user connecting Google Drive)
+ALLOWED_EMAILS = ""
+# Optional: Google OAuth Web Client ID & Google Picker config (secret GOOGLE_OAUTH_CLIENT_SECRET via `wrangler secret put`)
+GOOGLE_OAUTH_CLIENT_ID = ""
+GOOGLE_PICKER_API_KEY = ""
+GOOGLE_APP_ID = ""
+
+# Primary state store: Cloudflare D1 (Free tier: 5M reads/day, 100k writes/day, 5 GB)
+# Create via: npx wrangler d1 create sheetwarden-db
+# Then replace the placeholder database_id in wrangler.local.toml and run:
+#   npx wrangler d1 migrations apply sheetwarden-db --remote --config wrangler.local.toml
+[[d1_databases]]
+binding = "BW_DB"
+database_name = "sheetwarden-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+# Daily cleanup of expired sessions & rate-limit entries in D1 (03:00 UTC)
+[triggers]
+crons = ["0 3 * * *"]

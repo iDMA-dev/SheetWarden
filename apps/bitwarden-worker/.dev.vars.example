@@ -1,0 +1,21 @@
+# Copy to `.dev.vars` for local `wrangler dev` testing (NEVER commit `.dev.vars`)
+# In production, set secrets using `npx wrangler secret put <NAME>` inside apps/bitwarden-worker
+
+JWT_SECRET=replace-with-random-48-byte-base64-secret
+# 32-byte base64-encoded AES-256-GCM key used to encrypt TOTP secrets, OAuth refresh tokens & Google Sheet cells at rest
+SERVER_ENC_KEY=replace-with-32-byte-base64-key
+
+# --- Mode 1: BYO Google Sheets (Multi-User OAuth2 + Web Portal) ---
+STORAGE_MODE=byo-google-sheets
+GOOGLE_OAUTH_CLIENT_ID=your-oauth-client-id.apps.googleusercontent.com
+GOOGLE_OAUTH_CLIENT_SECRET=your-oauth-client-secret
+# Optional Google Picker keys (enables native Google Drive file/folder popup)
+GOOGLE_PICKER_API_KEY=
+GOOGLE_APP_ID=
+# Optional comma-separated email allowlist (leave blank for anyone to use their own Google Drive)
+ALLOWED_EMAILS=
+
+# --- Mode 2 (Optional Legacy): Single Shared Service Account ---
+# GOOGLE_SERVICE_ACCOUNT_EMAIL=hugo-pass-bot@your-project.iam.gserviceaccount.com
+# GOOGLE_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n"
+# GOOGLE_SPREADSHEET_ID=your-google-spreadsheet-id
