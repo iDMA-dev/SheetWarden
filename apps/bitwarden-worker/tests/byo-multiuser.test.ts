@@ -328,10 +328,12 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
       return app.request(`https://bw.hugo.test${path}`, { ...init, headers }, env);
     };
 
-    // 0. Root "/" serves the bilingual Web Portal HTML (VI + EN)
+    // 0. Root "/" serves the English-default bilingual Web Portal HTML (EN + VI)
     const home = await req('/');
     expect(home.status).toBe(200);
     const homeHtml = await home.text();
+    expect(homeHtml).toContain('<html lang="en">');
+    expect(homeHtml).toContain('class="lang-btn active" id="langEnBtn"');
     expect(homeHtml).toContain('Hugo Password Manager — BYO Google Sheet Vault');
     expect(homeHtml).toContain('id="langViBtn"');
     expect(homeHtml).toContain('id="langEnBtn"');

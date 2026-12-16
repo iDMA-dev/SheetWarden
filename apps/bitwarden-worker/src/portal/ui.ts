@@ -1,6 +1,6 @@
 export function renderPortalHtml(): string {
   return `<!DOCTYPE html>
-<html lang="vi">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -275,57 +275,57 @@ export function renderPortalHtml(): string {
         <div>
           <h1>Hugo Password Manager — BYO Google Sheet Vault</h1>
           <p class="subtitle" data-i18n-html="subtitleHtml">
-            Open-Source Zero-Knowledge Vault • Dữ liệu lưu trên Google Drive của chính bạn •
+            Open-Source Zero-Knowledge Vault • Stored in your own Google Drive •
             <a href="https://github.com/iDMA-dev/SheetWarden" target="_blank" rel="noopener" style="color:#93c5fd;">GitHub Source ↗</a>
           </p>
         </div>
       </div>
       <div class="header-right">
         <div class="lang-switch" role="group" aria-label="Language">
-          <button type="button" class="lang-btn active" id="langViBtn" data-lang="vi">VI</button>
-          <button type="button" class="lang-btn" id="langEnBtn" data-lang="en">EN</button>
+          <button type="button" class="lang-btn active" id="langEnBtn" data-lang="en">EN</button>
+          <button type="button" class="lang-btn" id="langViBtn" data-lang="vi">VI</button>
         </div>
         <div id="headerActions" class="row hidden" style="margin-top:0">
           <span id="oauthModeBadge" class="badge ok hidden"></span>
           <span id="userBadge" class="badge"></span>
-          <button class="btn btn-secondary" id="logoutBtn" data-i18n="logoutBtn">Đăng xuất Portal</button>
+          <button class="btn btn-secondary" id="logoutBtn" data-i18n="logoutBtn">Sign Out Portal</button>
         </div>
       </div>
     </div>
 
     <div id="toast" class="toast"></div>
 
-    <!-- Màn hình chưa đăng nhập Google -->
+    <!-- Guest view (not signed in with Google) -->
     <div id="guestView" class="card">
-      <h2 data-i18n="guestHeading">🔐 Kết nối Google Drive với OAuth App của chính bạn</h2>
+      <h2 data-i18n="guestHeading">🔐 Connect Your Google Drive with Your Own OAuth App</h2>
       <p style="color: var(--muted); margin-top: 6px;" data-i18n-html="guestIntroHtml">
-        Mỗi người dùng tự dùng <strong>Google OAuth Client ID &amp; Secret riêng</strong> và chọn <strong>thư mục + file Google Sheet trên Drive của chính mình</strong>.
-        Khóa của bạn được mã hóa tách biệt theo từng email (không chia sẻ cho người khác), không giới hạn 100 người dùng, và mọi mật khẩu đều được mã hóa Zero-Knowledge ngay trên app Bitwarden.
+        Each user brings their <strong>own Google OAuth Client ID &amp; Secret</strong> and chooses a <strong>folder + Google Sheet on their own Google Drive</strong>.
+        Your credentials are encrypted and strictly isolated per email (never shared with anyone else), with no 100-user limit and full Zero-Knowledge encryption inside official Bitwarden clients.
       </p>
 
       <div class="grid">
         <div class="step-box">
-          <strong data-i18n="step1Title">Bước 1: Tạo OAuth Client riêng</strong>
-          <p data-i18n-html="step1DescHtml">Lấy Client ID &amp; Secret miễn phí trên Google Cloud Console với quyền tối thiểu <code>drive.file</code>.</p>
+          <strong data-i18n="step1Title">Step 1: Create Your OAuth Client</strong>
+          <p data-i18n-html="step1DescHtml">Get a free Client ID &amp; Secret in Google Cloud Console with minimal <code>drive.file</code> scope.</p>
         </div>
         <div class="step-box">
-          <strong data-i18n="step2Title">Bước 2: Chọn thư mục &amp; Sheet</strong>
-          <p data-i18n="step2Desc">Tạo mới thư mục + Google Sheet hoặc chọn file Sheet có sẵn trên Drive của bạn.</p>
+          <strong data-i18n="step2Title">Step 2: Pick Folder &amp; Sheet</strong>
+          <p data-i18n="step2Desc">Create a new folder + Google Sheet or select an existing Sheet on your Drive.</p>
         </div>
         <div class="step-box">
-          <strong data-i18n="step3Title">Bước 3: Mở App Bitwarden</strong>
-          <p data-i18n="step3Desc">Dán Server URL vào Extension Chrome, Desktop Win/Mac hoặc Mobile để dùng ngay.</p>
+          <strong data-i18n="step3Title">Step 3: Open Bitwarden App</strong>
+          <p data-i18n="step3Desc">Paste the Server URL into Chrome Extension, Desktop (Win/Mac), or Mobile apps.</p>
         </div>
       </div>
 
-      <label data-i18n="redirectUriLabel">Authorized Redirect URI (dán URL này vào Google Cloud Console của bạn)</label>
+      <label data-i18n="redirectUriLabel">Authorized Redirect URI (paste into your Google Cloud Console)</label>
       <div class="code-box">
         <span id="redirectUriText"></span>
         <button id="copyRedirectBtn" type="button" class="btn btn-secondary" style="padding:6px 12px;font-size:12px;" data-i18n="copyBtn">Copy</button>
       </div>
 
       <div id="backupRedirectBlock" class="hidden">
-        <label data-i18n="backupRedirectUriLabel">Backup Redirect URI (thêm thêm để dự phòng khi dùng Server dự phòng)</label>
+        <label data-i18n="backupRedirectUriLabel">Backup Redirect URI (also add this for automatic backup server login)</label>
         <div class="code-box">
           <span id="backupRedirectUriText"></span>
           <button id="copyBackupRedirectBtn" type="button" class="btn btn-secondary" style="padding:6px 12px;font-size:12px;" data-i18n="copyBtn">Copy</button>
@@ -333,45 +333,45 @@ export function renderPortalHtml(): string {
       </div>
 
       <details class="guide">
-        <summary data-i18n="guideSummary">📖 Hướng dẫn nhanh 1 phút lấy Google OAuth Client ID &amp; Secret của riêng bạn</summary>
+        <summary data-i18n="guideSummary">📖 Quick 1-Minute Guide to Get Your Own Google OAuth Client ID &amp; Secret</summary>
         <ol>
-          <li data-i18n-html="guideLi1Html">Mở <a href="https://console.cloud.google.com/" target="_blank" rel="noopener" style="color:#93c5fd;">Google Cloud Console</a> → tạo 1 Project mới (miễn phí).</li>
-          <li data-i18n-html="guideLi2Html">Vào <strong>APIs &amp; Services → Library</strong> → bật cả <strong>Google Drive API</strong> và <strong>Google Sheets API</strong>.</li>
-          <li data-i18n-html="guideLi3Html">Vào <strong>Google Auth Platform</strong> (hoặc <strong>OAuth consent screen</strong>) → chọn <strong>External</strong> → thêm đúng 3 scope <code>openid</code>, <code>email</code>, <code>https://www.googleapis.com/auth/drive.file</code> → thêm Gmail của bạn vào <strong>Audience → Test users</strong> (không cần xin Google duyệt App).</li>
-          <li data-i18n-html="guideLi4Html">Vào <strong>Clients / Credentials → Create OAuth client ID</strong> (loại <strong>Web application</strong>) → dán cả <strong>Authorized Redirect URI</strong> và <strong>Backup Redirect URI</strong> ở trên vào → copy <strong>Client ID</strong> và <strong>Client Secret</strong> xuống bên dưới.</li>
+          <li data-i18n-html="guideLi1Html">Open <a href="https://console.cloud.google.com/" target="_blank" rel="noopener" style="color:#93c5fd;">Google Cloud Console</a> → create a new Project (free).</li>
+          <li data-i18n-html="guideLi2Html">Go to <strong>APIs &amp; Services → Library</strong> → enable both <strong>Google Drive API</strong> and <strong>Google Sheets API</strong>.</li>
+          <li data-i18n-html="guideLi3Html">Open <strong>Google Auth Platform</strong> (or <strong>OAuth consent screen</strong>) → choose <strong>External</strong> → add scopes <code>openid</code>, <code>email</code>, <code>https://www.googleapis.com/auth/drive.file</code> → add your Gmail to <strong>Audience → Test users</strong> (no Google app verification needed).</li>
+          <li data-i18n-html="guideLi4Html">Open <strong>Clients / Credentials → Create OAuth client ID</strong> (<strong>Web application</strong>) → add both the <strong>Authorized Redirect URI</strong> and <strong>Backup Redirect URI</strong> shown above → paste your <strong>Client ID</strong> and <strong>Client Secret</strong> below.</li>
         </ol>
       </details>
 
       <label for="byoClientId" data-i18n="clientIdLabel">Google OAuth Client ID</label>
       <input id="byoClientId" type="text" placeholder="123456789-xxxx.apps.googleusercontent.com" />
 
-      <label for="byoClientSecret" data-i18n="clientSecretLabel">Google OAuth Client Secret (mã hóa AES-256-GCM theo email của bạn, xóa sạch khi Ngắt kết nối)</label>
+      <label for="byoClientSecret" data-i18n="clientSecretLabel">Google OAuth Client Secret (AES-256-GCM encrypted per email, wiped on Disconnect)</label>
       <input id="byoClientSecret" type="password" autocomplete="off" placeholder="GOCSPX-..." />
 
       <div class="row" style="margin-top: 18px;">
-        <button id="byoStartBtn" type="button" class="btn btn-primary" data-i18n="byoStartBtn">Đăng nhập bằng Google OAuth của riêng bạn</button>
+        <button id="byoStartBtn" type="button" class="btn btn-primary" data-i18n="byoStartBtn">Sign in with Your Own Google OAuth</button>
       </div>
 
       <div id="serverOAuthSection" class="divider hidden">
-        <a href="/portal/auth/google" class="btn btn-secondary" data-i18n="serverOAuthBtn">Hoặc dùng nhanh OAuth chung của Server</a>
+        <a href="/portal/auth/google" class="btn btn-secondary" data-i18n="serverOAuthBtn">Or use shared Server OAuth</a>
       </div>
     </div>
 
-    <!-- Màn hình đã đăng nhập -->
+    <!-- Authenticated view -->
     <div id="authedView" class="hidden">
       <div class="card">
         <h2>
-          <span data-i18n="storageCardHeading">📁 Trạng thái Google Sheet lưu trữ</span>
-          <span id="bindingStatusBadge" class="badge warn" data-i18n="statusNotConnected">Chưa chọn Sheet</span>
+          <span data-i18n="storageCardHeading">📁 Google Sheet Storage Status</span>
+          <span id="bindingStatusBadge" class="badge warn" data-i18n="statusNotConnected">No Sheet Selected</span>
         </h2>
         <div id="bindingDetails" class="hidden">
           <div class="grid">
             <div class="step-box">
-              <strong data-i18n="boundFolderLabel">Thư mục lưu</strong>
+              <strong data-i18n="boundFolderLabel">Storage Folder</strong>
               <p id="boundFolderName">—</p>
             </div>
             <div class="step-box">
-              <strong data-i18n="boundSheetLabel">File Google Sheet</strong>
+              <strong data-i18n="boundSheetLabel">Google Sheet</strong>
               <p id="boundSheetName">—</p>
             </div>
             <div class="step-box">
@@ -380,78 +380,78 @@ export function renderPortalHtml(): string {
             </div>
           </div>
           <div class="row">
-            <a id="openSheetLink" href="#" target="_blank" rel="noopener" class="btn btn-secondary" data-i18n="openSheetBtn">Mở Google Sheet ↗</a>
-            <button id="disconnectBtn" class="btn btn-danger" data-i18n="disconnectBtn">Ngắt kết nối Google Sheet</button>
+            <a id="openSheetLink" href="#" target="_blank" rel="noopener" class="btn btn-secondary" data-i18n="openSheetBtn">Open Google Sheet ↗</a>
+            <button id="disconnectBtn" class="btn btn-danger" data-i18n="disconnectBtn">Disconnect Google Sheet</button>
           </div>
         </div>
       </div>
 
       <div class="card">
-        <h2 data-i18n="pickerCardHeading">⚙️ Chọn hoặc tạo Google Sheet lưu Vault</h2>
+        <h2 data-i18n="pickerCardHeading">⚙️ Choose or Create Your Vault Google Sheet</h2>
         <div class="tabs">
-          <button class="tab active" data-tab="create" data-i18n="tabCreate">Tạo mới Thư mục &amp; Sheet</button>
-          <button class="tab" data-tab="existing" data-i18n="tabExisting">Chọn Sheet có sẵn</button>
-          <button class="tab" data-tab="manual" data-i18n="tabManual">Nhập Spreadsheet ID</button>
+          <button class="tab active" data-tab="create" data-i18n="tabCreate">Create Folder &amp; Sheet</button>
+          <button class="tab" data-tab="existing" data-i18n="tabExisting">Pick Existing Sheet</button>
+          <button class="tab" data-tab="manual" data-i18n="tabManual">Enter Spreadsheet ID</button>
         </div>
 
         <div id="tab-create">
-          <label for="existingFolderSelect" data-i18n="existingFolderLabel">Chọn thư mục cha có sẵn (hoặc tạo mới ở dưới)</label>
+          <label for="existingFolderSelect" data-i18n="existingFolderLabel">Choose an existing parent folder (or create a new one below)</label>
           <select id="existingFolderSelect">
-            <option value="" data-i18n="defaultFolderOpt">-- Tạo thư mục mới / Lưu ở gốc Drive --</option>
+            <option value="" data-i18n="defaultFolderOpt">-- Create new folder / Save in Drive root --</option>
           </select>
 
-          <label for="newFolderName" data-i18n="newFolderLabel">Tên thư mục mới (nếu không chọn thư mục ở trên)</label>
-          <input id="newFolderName" type="text" value="SheetWarden_Vault" data-i18n-placeholder="folderNamePlaceholder" placeholder="Ví dụ: SheetWarden_Vault" />
+          <label for="newFolderName" data-i18n="newFolderLabel">New folder name (if no existing folder is selected)</label>
+          <input id="newFolderName" type="text" value="SheetWarden_Vault" data-i18n-placeholder="folderNamePlaceholder" placeholder="Example: SheetWarden_Vault" />
 
-          <label for="newSheetName" data-i18n="newSheetLabel">Tên file Google Sheet</label>
-          <input id="newSheetName" type="text" value="SheetWarden_Vault" data-i18n-placeholder="sheetNamePlaceholder" placeholder="Ví dụ: SheetWarden_Vault" />
+          <label for="newSheetName" data-i18n="newSheetLabel">Google Sheet name</label>
+          <input id="newSheetName" type="text" value="SheetWarden_Vault" data-i18n-placeholder="sheetNamePlaceholder" placeholder="Example: SheetWarden_Vault" />
 
           <div class="row">
-            <button id="createVaultBtn" class="btn btn-primary" data-i18n="createVaultBtn">Tạo Thư mục &amp; Khởi tạo Sheet</button>
-            <button id="refreshDriveBtn" class="btn btn-secondary" data-i18n="refreshDriveBtn">Tải lại danh sách Drive</button>
+            <button id="createVaultBtn" class="btn btn-primary" data-i18n="createVaultBtn">Create Folder &amp; Initialize Sheet</button>
+            <button id="refreshDriveBtn" class="btn btn-secondary" data-i18n="refreshDriveBtn">Reload Drive List</button>
           </div>
         </div>
 
         <div id="tab-existing" class="hidden">
-          <label for="existingSheetSelect" data-i18n="existingSheetLabel">Danh sách Google Sheet khả dụng</label>
+          <label for="existingSheetSelect" data-i18n="existingSheetLabel">Available Google Sheets</label>
           <select id="existingSheetSelect">
-            <option value="" data-i18n="loadingOpt">-- Đang tải... --</option>
+            <option value="" data-i18n="loadingOpt">-- Loading... --</option>
           </select>
           <div class="row">
-            <button id="selectExistingBtn" class="btn btn-primary" data-i18n="selectExistingBtn">Kết nối Sheet đã chọn</button>
-            <button id="pickerBtn" class="btn btn-secondary hidden" data-i18n="pickerBtn">Mở Google Picker</button>
+            <button id="selectExistingBtn" class="btn btn-primary" data-i18n="selectExistingBtn">Connect Selected Sheet</button>
+            <button id="pickerBtn" class="btn btn-secondary hidden" data-i18n="pickerBtn">Open Google Picker</button>
           </div>
         </div>
 
         <div id="tab-manual" class="hidden">
-          <label for="manualSheetId" data-i18n="manualSheetLabel">Dán Spreadsheet ID hoặc URL Google Sheet</label>
-          <input id="manualSheetId" type="text" data-i18n-placeholder="manualSheetPlaceholder" placeholder="https://docs.google.com/spreadsheets/d/1AbC.../edit hoặc 1AbC..." />
+          <label for="manualSheetId" data-i18n="manualSheetLabel">Paste Spreadsheet ID or Google Sheet URL</label>
+          <input id="manualSheetId" type="text" data-i18n-placeholder="manualSheetPlaceholder" placeholder="https://docs.google.com/spreadsheets/d/1AbC.../edit or 1AbC..." />
           <div class="row">
-            <button id="selectManualBtn" class="btn btn-primary" data-i18n="selectManualBtn">Kiểm tra &amp; Kết nối</button>
+            <button id="selectManualBtn" class="btn btn-primary" data-i18n="selectManualBtn">Verify &amp; Connect</button>
           </div>
         </div>
       </div>
 
       <div class="card">
-        <h2 data-i18n="bwCardHeading">🚀 Kết nối App Bitwarden chính chủ</h2>
+        <h2 data-i18n="bwCardHeading">🚀 Connect Official Bitwarden Clients</h2>
         <p style="color: var(--muted); margin-top: 4px;" data-i18n-html="bwCardIntroHtml">
-          Mở <strong>Bitwarden Extension</strong> (Chrome/Edge/Firefox), <strong>Bitwarden Desktop</strong> (Windows/macOS) hoặc <strong>Bitwarden Mobile</strong> (iOS/Android):
+          Open <strong>Bitwarden Extension</strong> (Chrome/Edge/Firefox), <strong>Bitwarden Desktop</strong> (Windows/macOS), or <strong>Bitwarden Mobile</strong> (iOS/Android):
         </p>
-        <label data-i18n="serverUrlLabel">Server URL (Chọn "Self-hosted" ở màn hình đăng nhập và dán URL này)</label>
+        <label data-i18n="serverUrlLabel">Server URL (Choose "Self-hosted" on the login screen and paste this URL)</label>
         <div class="code-box">
           <span id="serverUrlText"></span>
           <button id="copyUrlBtn" class="btn btn-secondary" style="padding:6px 12px;font-size:12px;" data-i18n="copyBtn">Copy</button>
         </div>
 
         <div id="backupServerUrlBlock" class="hidden">
-          <label data-i18n="backupServerUrlLabel">Backup Server URL (dùng khi Server chính gặp sự cố)</label>
+          <label data-i18n="backupServerUrlLabel">Backup Server URL (use if the primary domain is unreachable)</label>
           <div class="code-box">
             <span id="backupServerUrlText"></span>
             <button id="copyBackupUrlBtn" class="btn btn-secondary" style="padding:6px 12px;font-size:12px;" data-i18n="copyBtn">Copy</button>
           </div>
         </div>
 
-        <label data-i18n="bwEmailLabel">Email dùng để Tạo tài khoản / Đăng nhập trên Bitwarden</label>
+        <label data-i18n="bwEmailLabel">Email for Bitwarden Account Registration / Login</label>
         <div class="code-box">
           <span id="bitwardenEmailText"></span>
           <button id="copyEmailBtn" class="btn btn-secondary" style="padding:6px 12px;font-size:12px;" data-i18n="copyBtn">Copy</button>
@@ -464,7 +464,7 @@ export function renderPortalHtml(): string {
     const $ = (id) => document.getElementById(id);
     const LANG_STORAGE_KEY = 'hugo_portal_lang';
     let currentState = null;
-    let currentLang = 'vi';
+    let currentLang = 'en';
 
     const I18N = {
       vi: {
@@ -612,7 +612,7 @@ export function renderPortalHtml(): string {
     };
 
     function t(key) {
-      return (I18N[currentLang] && I18N[currentLang][key]) || I18N.vi[key] || key;
+      return (I18N[currentLang] && I18N[currentLang][key]) || I18N.en[key] || key;
     }
 
     function detectInitialLang() {
@@ -625,11 +625,11 @@ export function renderPortalHtml(): string {
         const saved = localStorage.getItem(LANG_STORAGE_KEY);
         if (saved === 'vi' || saved === 'en') return saved;
       } catch {}
-      return (navigator.language || '').toLowerCase().startsWith('vi') ? 'vi' : 'en';
+      return 'en';
     }
 
     function applyLanguage(lang, persist = true) {
-      currentLang = lang === 'en' ? 'en' : 'vi';
+      currentLang = lang === 'vi' ? 'vi' : 'en';
       document.documentElement.lang = currentLang;
       if (persist) {
         try { localStorage.setItem(LANG_STORAGE_KEY, currentLang); } catch {}
