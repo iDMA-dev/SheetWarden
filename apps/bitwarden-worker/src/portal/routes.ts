@@ -232,6 +232,104 @@ export async function resolveEmailByUserId(
   return kv.get(`bw:binding:uid:${userId}`);
 }
 
+interface GoogleErrorPayload {
+  error?: {
+    code?: number;
+    message?: string;
+    status?: string;
+    details?: Array<{
+      reason?: string;
+      metadata?: { service?: string };
+    }>;
+  } | string;
+  error_description?: string;
+}
+
+function parseGoogleErrorPayload(raw: string): GoogleErrorPayload | null {
+  const idx = raw.indexOf('{');
+  if (idx === -1) return null;
+  try {
+    return JSON.parse(raw.slice(idx)) as GoogleErrorPayload;
+  } catch {
+    return null;
+  }
+}
+
+export function formatPortalUpstreamError(err: unknown): {
+  status: 400 | 401 | 403 | 502 | 500;
+  message: string;
+} {
+  const raw = err instanceof Error ? err.message : String(err);
+  const parsed = parseGoogleErrorPayload(raw);
+
+  const errObj =
+    parsed?.error && typeof parsed.error === 'object' ? parsed.error : undefined;
+  const details = Array.isArray(errObj?.details) ? errObj.details : [];
+  const hasServiceDisabled =
+    details.some((d) => d?.reason === 'SERVICE_DISABLED') ||
+    /SERVICE_DISABLED|has not been used in project|is disabled/i.test(raw);
+  const serviceHint = details
+    .map((d) => d?.metadata?.service ?? '')
+    .filter(Boolean)
+    .join(' ');
+
+  if (
+    hasServiceDisabled &&
+    (/sheets\.googleapis\.com|Google Sheets API/i.test(raw) ||
+      /sheets\.googleapis\.com/i.test(serviceHint))
+  ) {
+    return {
+      status: 400,
+      message:
+        "Google Sheets API is not enabled in your Google Cloud project. Enable 'Google Sheets API' in Google Cloud Console (APIs & Services -> Library), wait ~1 minute, then retry (or switch to 'Pick Existing Sheet' if the sheet was already created).",
+    };
+  }
+
+  if (
+    hasServiceDisabled &&
+    (/drive\.googleapis\.com|Google Drive API/i.test(raw) ||
+      /drive\.googleapis\.com/i.test(serviceHint))
+  ) {
+    return {
+      status: 400,
+      message:
+        "Google Drive API is not enabled in your Google Cloud project. Enable 'Google Drive API' in Google Cloud Console (APIs & Services -> Library), wait ~1 minute, then retry.",
+    };
+  }
+
+  if (
+    /invalid_grant|unauthorized_client/i.test(raw) ||
+    raw.includes('Google OAuth refresh failed (400)') ||
+    raw.includes('Google OAuth refresh failed (401)')
+  ) {
+    return {
+      status: 401,
+      message:
+        'Google authorization expired or was revoked. Please click Logout and reconnect Google.',
+    };
+  }
+
+  const upstreamMatch = raw.match(
+    /^Google (Sheets API|Drive [^()]+|OAuth [^()]+?) (?:error|failed) \((\d{3})\):/,
+  );
+  if (upstreamMatch) {
+    const code = Number(upstreamMatch[2]);
+    const rawDetail =
+      errObj?.message ||
+      parsed?.error_description ||
+      (typeof parsed?.error === 'string' ? parsed.error : '');
+    const detail = rawDetail.replace(/\s+/g, ' ').trim().slice(0, 260);
+    const status: 400 | 401 | 403 | 502 =
+      code === 401 ? 401 : code === 403 ? 403 : code === 400 || code === 404 ? 400 : 502;
+    return {
+      status,
+      message: detail ? `Google API error (${code}): ${detail}` : `Google API error (${code})`,
+    };
+  }
+
+  return { status: 500, message: 'Internal server error' };
+}
+
 export function registerPortalRoutes<
   Env extends {
     Bindings: BitwardenWorkerEnv;

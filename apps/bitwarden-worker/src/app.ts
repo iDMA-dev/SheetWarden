@@ -7,6 +7,7 @@ import {
 } from '@hugo-pass/crypto-core';
 import {
   deleteRegistrationCode,
+  formatPortalUpstreamError,
   getActiveRegistrationCode,
   getUserStorageBinding,
   isEmailAllowedForPortal,
@@ -216,6 +217,29 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
       auth: AuthVars;
     };
   }>();
+
+  app.onError((err, c) => {
+    let pathname = '';
+    try {
+      pathname = new URL(c.req.url).pathname;
+    } catch {
+      pathname = c.req.path;
+    }
+    console.error(
+      '[sheetwarden error]',
+      c.req.method,
+      pathname,
+      err instanceof Error ? err.message : String(err),
+    );
+    if (pathname.startsWith('/portal/')) {
+      const formatted = formatPortalUpstreamError(err);
+      return c.json({ error: formatted.message }, formatted.status);
+    }
+    if (err instanceof StorageNotConnectedError) {
+      return c.json(bwError(err.message), 400);
+    }
+    return c.json(bwError('Internal server error'), 500);
+  });
 
   // CORS + Security Headers
   app.use('*', async (c, next) => {

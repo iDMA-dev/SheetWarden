@@ -886,4 +886,146 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     expect(disc.status).toBe(200);
     expect(await kv.get('bw:binding:email:alice@gmail.com')).toBeNull();
   });
+
+  it('formats Google Sheets/Drive SERVICE_DISABLED and OAuth invalid_grant as structured Portal JSON errors', async () => {
+    const setupPortalSession = async (googleFetchImpl: typeof fetch) => {
+      const kv = new MemoryKVStore();
+      const env: BitwardenWorkerEnv = {
+        BW_KV: kv,
+        JWT_SECRET: 'err-fmt-jwt-secret-at-least-32-chars!!',
+        SERVER_ENC_KEY: bytesToBase64(randomBytes(32)),
+        STORAGE_MODE: 'byo-google-sheets',
+        ENCRYPT_SHEET_AT_REST: 'true',
+      };
+      const app = createBitwardenApp({
+        kvFactory: () => kv,
+        googleFetchImpl,
+      });
+      const req = (path: string, init: RequestInit = {}) =>
+        app.request(`https://pass.idma.dev${path}`, init, env);
+
+      const startRes = await req('/portal/auth/google/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clientId: 'err-test.apps.googleusercontent.com',
+          clientSecret: 'GOCSPX-err-test-secret',
+        }),
+      });
+      const { authUrl } = (await startRes.json()) as { authUrl: string };
+      const state = new URL(authUrl).searchParams.get('state')!;
+      const cbRes = await req(
+        `/portal/auth/google/callback?code=alice&state=${encodeURIComponent(state)}`,
+      );
+      const cookie = extractCookieValue(cbRes.headers.get('Set-Cookie'), 'hugo_portal_sid');
+      return { req, cookie };
+    };
+
+    // Case 1: Google Sheets API disabled during POST /portal/api/drive/create-vault
+    {
+      const baseFetch = createMockGoogleFetch({
+        folders: new Map(),
+        sheets: new Map(),
+        revokedTokens: [],
+      });
+      const sheetsDisabledFetch: typeof fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.startsWith('https://sheets.googleapis.com/')) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 403,
+                message:
+                  'Google Sheets API has not been used in project 984066222109 before or it is disabled.',
+                status: 'PERMISSION_DENIED',
+                details: [
+                  {
+                    reason: 'SERVICE_DISABLED',
+                    metadata: { service: 'sheets.googleapis.com' },
+                  },
+                ],
+              },
+            }),
+            { status: 403 },
+          );
+        }
+        return baseFetch(input, init);
+      };
+      const { req, cookie } = await setupPortalSession(sheetsDisabledFetch);
+      const res = await req('/portal/api/drive/create-vault', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({ folderName: 'VaultFolder', sheetName: 'VaultSheet' }),
+      });
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { error?: string };
+      expect(body.error).toContain('Google Sheets API is not enabled');
+    }
+
+    // Case 2: Google Drive API disabled during GET /portal/api/drive/folders
+    {
+      const baseFetch = createMockGoogleFetch({
+        folders: new Map(),
+        sheets: new Map(),
+        revokedTokens: [],
+      });
+      const driveDisabledFetch: typeof fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.startsWith('https://www.googleapis.com/drive/v3/files')) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 403,
+                message:
+                  'Google Drive API has not been used in project 984066222109 before or it is disabled.',
+                status: 'PERMISSION_DENIED',
+                details: [
+                  {
+                    reason: 'SERVICE_DISABLED',
+                    metadata: { service: 'drive.googleapis.com' },
+                  },
+                ],
+              },
+            }),
+            { status: 403 },
+          );
+        }
+        return baseFetch(input, init);
+      };
+      const { req, cookie } = await setupPortalSession(driveDisabledFetch);
+      const res = await req('/portal/api/drive/folders', {
+        headers: { Cookie: cookie },
+      });
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { error?: string };
+      expect(body.error).toContain('Google Drive API is not enabled');
+    }
+
+    // Case 3: OAuth refresh returns 400 invalid_grant during GET /portal/api/drive/folders
+    {
+      const baseFetch = createMockGoogleFetch({
+        folders: new Map(),
+        sheets: new Map(),
+        revokedTokens: [],
+      });
+      const revokedFetch: typeof fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        const bodyStr = typeof init?.body === 'string' ? init.body : '';
+        if (
+          url === 'https://oauth2.googleapis.com/token' &&
+          new URLSearchParams(bodyStr).get('grant_type') === 'refresh_token'
+        ) {
+          return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 });
+        }
+        return baseFetch(input, init);
+      };
+      const { req, cookie } = await setupPortalSession(revokedFetch);
+      const res = await req('/portal/api/drive/folders', {
+        headers: { Cookie: cookie },
+      });
+      expect(res.status).toBe(401);
+      const body = (await res.json()) as { error?: string };
+      expect(body.error).toContain('expired or was revoked');
+    }
+  });
 });
