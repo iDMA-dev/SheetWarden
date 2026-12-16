@@ -328,10 +328,16 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
       return app.request(`https://bw.hugo.test${path}`, { ...init, headers }, env);
     };
 
-    // 0. Root "/" serves the Vietnamese Web Portal HTML
+    // 0. Root "/" serves the bilingual Web Portal HTML (VI + EN)
     const home = await req('/');
     expect(home.status).toBe(200);
-    expect(await home.text()).toContain('Hugo Password Manager — BYO Google Sheet Vault');
+    const homeHtml = await home.text();
+    expect(homeHtml).toContain('Hugo Password Manager — BYO Google Sheet Vault');
+    expect(homeHtml).toContain('id="langViBtn"');
+    expect(homeHtml).toContain('id="langEnBtn"');
+    expect(homeHtml).toContain('hugo_portal_lang');
+    expect(homeHtml).toContain('Sign in with Your Own Google OAuth');
+    expect(homeHtml).toContain('Đăng nhập bằng Google OAuth của riêng bạn');
 
     // Unconnected user cannot register yet
     const unconnectedReg = await req(
