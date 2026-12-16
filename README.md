@@ -18,7 +18,7 @@ Because each user's vault lives in **their own Google Sheet** and payloads are e
 
 | Model | How It Works | Free Tier Capacity & Privacy | Best For |
 | :--- | :--- | :--- | :--- |
-| **1. Shared Cloudflare Worker** | One operator deploys **one** Worker URL and shares it with family, teammates, or community users. Each user signs in with their own Google account and picks/creates a Sheet on **their own Google Drive**. | Runs inside Cloudflare's Free Tier (**5,000,000 D1 reads/day**, **100,000 D1 writes/day**, **100,000 Worker requests/day**). Zero-Knowledge encryption means **even the server owner cannot read anyone's passwords**. *(Google OAuth in Testing mode allows up to 100 test emails; publish the OAuth app for unlimited public users.)* | Non-technical friends, teams, or families who want zero infrastructure setup. |
+| **1. Public / Shared Cloudflare Worker** | Use our public hosted instance ([`https://pass.idma.dev`](https://pass.idma.dev), backup [`https://pass2.idma.dev`](https://pass2.idma.dev)) or share one Worker URL across teams. With **Per-User BYO Google OAuth**, each user enters their own Google Cloud Client ID & Secret (`drive.file`) and saves their vault on **their own Google Drive**. | Runs inside Cloudflare's Free Tier (**5,000,000 D1 reads/day**, **100,000 D1 writes/day**, **100,000 Worker requests/day**). **Unlimited public users** (no 100-user OAuth cap and zero need to trust a shared Google OAuth screen). Zero-Knowledge encryption means **even the server owner cannot read anyone's passwords**. | Public users, teams, or families who want zero server setup while keeping their own Google Cloud credentials. |
 | **2. Self-Hosted Personal Worker** | Each user deploys their own independent Worker + D1 database onto **their own free Cloudflare account** and uses their own Google Cloud OAuth credentials. | **100% independent** infrastructure, full source control, zero reliance on third-party uptime. Free via Cloudflare Workers + D1 Free Tier. | Developers, privacy enthusiasts, or organizations wanting full infrastructure sovereignty. |
 
 ---
@@ -29,8 +29,8 @@ Users can audit every line of code running on this server:
 
 1. **Client-Side Zero-Knowledge Encryption:** Official Bitwarden clients encrypt your vault key, titles, URLs, usernames, passwords, notes, and TOTP secrets **on your device** before anything leaves your browser or phone. Neither the Cloudflare Worker operator nor Google can read your passwords.
 2. **Your Data Lives in Your Own Google Drive:** Each user signs in on the Web Portal (`/`), chooses or creates a folder and Google Sheet in **their own Google Drive**, and can revoke access at any time (`POST /portal/api/disconnect`).
-3. **Minimal OAuth Scope (`drive.file`):** Hugo Password Manager only requests `openid email https://www.googleapis.com/auth/drive.file` — it cannot list, read, or modify unrelated files in your Google Drive.
-4. **Optional Layer-2 At-Rest Wrapping (`ENCRYPT_SHEET_AT_REST`):** Sheet cells (`BW_Users`, `BW_Ciphers`, `BW_Folders`) can additionally be wrapped with `AES-256-GCM` before hitting Google Sheets.
+3. **Minimal OAuth Scope (`drive.file`) & BYO OAuth Credentials:** Hugo Password Manager only requests `openid email https://www.googleapis.com/auth/drive.file` — it cannot list, read, or modify unrelated files in your Google Drive. Users can bring **their own Google Cloud OAuth Client ID & Secret** directly on the Web Portal (encrypted at rest via `AES-256-GCM`), so you never even have to trust another operator's Google OAuth consent screen.
+4. **Optional Layer-2 At-Rest Wrapping (`ENCRYPT_SHEET_AT_REST`) & Backup Domain (`BACKUP_SERVER_URL`):** Sheet cells (`BW_Users`, `BW_Ciphers`, `BW_Folders`) can additionally be wrapped with `AES-256-GCM` before hitting Google Sheets, and operators can expose a `BACKUP_SERVER_URL` (for example `https://pass2.idma.dev` alongside `https://pass.idma.dev`) backed by the same D1 binding and Google Sheet.
 5. **No Secrets in Source Control:** All deployment keys (`JWT_SECRET`, `SERVER_ENC_KEY`, `GOOGLE_OAUTH_CLIENT_SECRET`), Cloudflare `account_id`, and D1 `database_id` live strictly in Cloudflare Secrets and gitignored `wrangler.local.toml`.
 
 ---
@@ -68,10 +68,11 @@ Users can audit every line of code running on this server:
    npm install
    npm test
    ```
-2. **Create a Google OAuth 2.0 Web Client:**
+2. **Create a Google OAuth 2.0 Web Client (either server-wide or per-user in the Web Portal):**
    - Enable **Google Drive API** and **Google Sheets API** in Google Cloud Console.
-   - Add `https://<your-worker>.workers.dev/portal/auth/google/callback` as an Authorized Redirect URI.
+   - Add `https://<your-worker>/portal/auth/google/callback` (and your backup domain's callback if configuring `BACKUP_SERVER_URL`) as an Authorized Redirect URI.
    - Configure scopes: `openid`, `email`, `https://www.googleapis.com/auth/drive.file`.
+   - For **Per-User BYO OAuth mode**, you can leave `GOOGLE_OAUTH_CLIENT_ID` and `GOOGLE_OAUTH_CLIENT_SECRET` unset on the server — every user will enter their own OAuth credentials safely on `/`.
 3. **Create your local gitignored Wrangler config & D1 database:**
    ```bash
    cd apps/bitwarden-worker
@@ -88,8 +89,9 @@ Users can audit every line of code running on this server:
 
    npx wrangler secret put JWT_SECRET --config wrangler.local.toml
    npx wrangler secret put SERVER_ENC_KEY --config wrangler.local.toml
-   npx wrangler secret put GOOGLE_OAUTH_CLIENT_ID --config wrangler.local.toml
-   npx wrangler secret put GOOGLE_OAUTH_CLIENT_SECRET --config wrangler.local.toml
+   # Optional if using Per-User BYO OAuth in the Web Portal:
+   # npx wrangler secret put GOOGLE_OAUTH_CLIENT_ID --config wrangler.local.toml
+   # npx wrangler secret put GOOGLE_OAUTH_CLIENT_SECRET --config wrangler.local.toml
    ```
 5. **Deploy:**
    ```bash

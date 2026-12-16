@@ -22,6 +22,7 @@ interface FakeDriveState {
     }
   >;
   revokedTokens: string[];
+  tokenRequests?: Array<{ grantType: string; clientId: string; clientSecret: string }>;
 }
 
 function createMockGoogleFetch(state: FakeDriveState): typeof fetch {
@@ -40,7 +41,12 @@ function createMockGoogleFetch(state: FakeDriveState): typeof fetch {
     // 1. OAuth Token Exchange & Refresh
     if (url === 'https://oauth2.googleapis.com/token') {
       const params = new URLSearchParams(bodyStr);
-      const grantType = params.get('grant_type');
+      const grantType = params.get('grant_type') ?? '';
+      state.tokenRequests?.push({
+        grantType,
+        clientId: params.get('client_id') ?? '',
+        clientSecret: params.get('client_secret') ?? '',
+      });
       if (grantType === 'authorization_code') {
         const code = params.get('code') ?? '';
         // code encodes the mock user ("alice" or "bob")
@@ -325,7 +331,7 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     // 0. Root "/" serves the Vietnamese Web Portal HTML
     const home = await req('/');
     expect(home.status).toBe(200);
-    expect(await home.text()).toContain('SheetWarden — BYO Google Sheet Vault');
+    expect(await home.text()).toContain('Hugo Password Manager — BYO Google Sheet Vault');
 
     // Unconnected user cannot register yet
     const unconnectedReg = await req(
@@ -565,5 +571,190 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
       headers: { Authorization: `Bearer ${bobBw.access_token}` },
     });
     expect(bobSyncAfterAliceDisc.status).toBe(200);
+  });
+
+  it('supports per-user BYO Google OAuth Client ID & Secret with zero server OAuth config', async () => {
+    const tokenRequests: Array<{
+      grantType: string;
+      clientId: string;
+      clientSecret: string;
+    }> = [];
+    const driveState: FakeDriveState = {
+      folders: new Map(),
+      sheets: new Map(),
+      revokedTokens: [],
+      tokenRequests,
+    };
+
+    const kv = new MemoryKVStore();
+    const env: BitwardenWorkerEnv = {
+      BW_KV: kv,
+      JWT_SECRET: 'byo-oauth-jwt-secret-at-least-32-chars',
+      SERVER_ENC_KEY: bytesToBase64(randomBytes(32)),
+      STORAGE_MODE: 'byo-google-sheets',
+      ENCRYPT_SHEET_AT_REST: 'true',
+      BACKUP_SERVER_URL: 'https://pass2.idma.dev',
+    };
+
+    const app = createBitwardenApp({
+      kvFactory: () => kv,
+      googleFetchImpl: createMockGoogleFetch(driveState),
+    });
+
+    const req = (path: string, init: RequestInit = {}) => {
+      const headers = new Headers(init.headers);
+      if (!headers.has('CF-Connecting-IP')) {
+        headers.set('CF-Connecting-IP', '203.0.113.99');
+      }
+      return app.request(`https://pass.idma.dev${path}`, { ...init, headers }, env);
+    };
+
+    // 1. Unauthenticated /portal/api/me shows serverOAuthEnabled=false and backupServerUrl
+    const guestMe = (await (await req('/portal/api/me')).json()) as {
+      authenticated: boolean;
+      serverOAuthEnabled: boolean;
+      backupServerUrl: string | null;
+    };
+    expect(guestMe).toEqual({
+      authenticated: false,
+      serverOAuthEnabled: false,
+      backupServerUrl: 'https://pass2.idma.dev',
+    });
+
+    // Reject invalid BYO OAuth input
+    const badStart = await req('/portal/auth/google/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId: 'short', clientSecret: '123' }),
+    });
+    expect(badStart.status).toBe(400);
+
+    // 2. Alice submits her own Google OAuth Client ID & Secret
+    const startRes = await req('/portal/auth/google/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clientId: 'alice-own.apps.googleusercontent.com',
+        clientSecret: 'GOCSPX-alice-own-secret',
+      }),
+    });
+    expect(startRes.status).toBe(200);
+    const { authUrl } = (await startRes.json()) as { authUrl: string };
+    const parsedAuth = new URL(authUrl);
+    expect(parsedAuth.searchParams.get('client_id')).toBe('alice-own.apps.googleusercontent.com');
+    expect(parsedAuth.searchParams.get('redirect_uri')).toBe(
+      'https://pass.idma.dev/portal/auth/google/callback',
+    );
+    const state = parsedAuth.searchParams.get('state')!;
+
+    // 3. Follow callback -> creates Portal session cookie
+    const cbRes = await req(
+      `/portal/auth/google/callback?code=alice&state=${encodeURIComponent(state)}`,
+    );
+    expect(cbRes.status).toBe(302);
+    const cookie = extractCookieValue(cbRes.headers.get('Set-Cookie'), 'hugo_portal_sid');
+    expect(cookie).toBeTruthy();
+
+    // 4. Alice creates her vault Sheet using her own OAuth client
+    const createVaultRes = await req('/portal/api/drive/create-vault', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        folderName: 'Alice_Own_OAuth',
+        sheetName: 'Alice_Sheet',
+      }),
+    });
+    expect(createVaultRes.status).toBe(200);
+
+    // 5. Verify /portal/api/me reports oauthMode="byo" and NEVER leaks OAuth secret
+    const meRes = await req('/portal/api/me', { headers: { Cookie: cookie } });
+    const meText = await meRes.text();
+    const meJson = JSON.parse(meText) as {
+      authenticated: boolean;
+      oauthMode: string;
+      oauthClientIdPreview: string;
+      backupServerUrl: string;
+    };
+    expect(meJson.authenticated).toBe(true);
+    expect(meJson.oauthMode).toBe('byo');
+    expect(meJson.oauthClientIdPreview).toBe('alice-own.apps.g...');
+    expect(meJson.backupServerUrl).toBe('https://pass2.idma.dev');
+    expect(meText).not.toContain('GOCSPX-alice-own-secret');
+    expect(meText).not.toContain('encryptedOAuthClientSecret');
+
+    // 6. Register + login Bitwarden user + create cipher + sync using Alice's own OAuth client
+    const aliceHash = bytesToBase64(randomBytes(32));
+    const vRes = await req('/identity/accounts/register/send-verification-email', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'alice@gmail.com' }),
+    });
+    const emailToken = (await vRes.json()) as string;
+    await req('/identity/accounts/register/finish', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'alice@gmail.com',
+        masterPasswordHash: aliceHash,
+        userSymmetricKey: '2.alice_key',
+        emailVerificationToken: emailToken,
+        kdf: 0,
+        kdfIterations: 600000,
+      }),
+    });
+    const tokRes = await req('/identity/connect/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'password',
+        username: 'alice@gmail.com',
+        password: aliceHash,
+        deviceIdentifier: 'dev_byo_alice',
+      }).toString(),
+    });
+    const { access_token } = (await tokRes.json()) as { access_token: string };
+
+    const addCipher = await req('/api/ciphers', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${access_token}`,
+      },
+      body: JSON.stringify({
+        type: 1,
+        name: '2.my_site',
+        login: { password: '2.my_secret_pw' },
+      }),
+    });
+    expect(addCipher.status).toBe(200);
+
+    const syncRes = await req('/api/sync', {
+      headers: { Authorization: `Bearer ${access_token}` },
+    });
+    expect(syncRes.status).toBe(200);
+    const syncData = (await syncRes.json()) as { ciphers: Array<{ id: string }> };
+    expect(syncData.ciphers).toHaveLength(1);
+
+    // Verify BOTH authorization_code and refresh_token used Alice's own OAuth credentials
+    const codeReq = tokenRequests.find((t) => t.grantType === 'authorization_code');
+    const refreshReqs = tokenRequests.filter((t) => t.grantType === 'refresh_token');
+    expect(codeReq).toEqual({
+      grantType: 'authorization_code',
+      clientId: 'alice-own.apps.googleusercontent.com',
+      clientSecret: 'GOCSPX-alice-own-secret',
+    });
+    expect(refreshReqs.length).toBeGreaterThanOrEqual(1);
+    for (const r of refreshReqs) {
+      expect(r.clientId).toBe('alice-own.apps.googleusercontent.com');
+      expect(r.clientSecret).toBe('GOCSPX-alice-own-secret');
+    }
+
+    // 7. Disconnect removes binding & wipes encrypted client secret / refresh token
+    const disc = await req('/portal/api/disconnect', {
+      method: 'POST',
+      headers: { Cookie: cookie },
+    });
+    expect(disc.status).toBe(200);
+    expect(await kv.get('bw:binding:email:alice@gmail.com')).toBeNull();
   });
 });

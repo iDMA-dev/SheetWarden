@@ -49,8 +49,8 @@ Please do the following in order:
    - Configure OAuth Consent Screen with scopes `openid`, `email`, and `https://www.googleapis.com/auth/drive.file` (and add my email to Test Users if in Testing mode).
    - Create an OAuth 2.0 Web Client ID with Redirect URI:
      `https://<my-worker-subdomain>.workers.dev/portal/auth/google/callback`
-6. Generate random `JWT_SECRET` (48 bytes) and `SERVER_ENC_KEY` (32 bytes) without printing them in chat, and help me upload `JWT_SECRET`, `SERVER_ENC_KEY`, `GOOGLE_OAUTH_CLIENT_ID`, and `GOOGLE_OAUTH_CLIENT_SECRET` safely via `npx wrangler secret put --config wrangler.local.toml`.
-7. Deploy the Worker (`npx wrangler deploy --config wrangler.local.toml`), verify `/health`, `/api/config`, and `/` return HTTP 200, and give me clear instructions to connect my Google Sheet on the Web Portal and sign in with the official Bitwarden browser extension / app.
+6. Generate random `JWT_SECRET` (48 bytes) and `SERVER_ENC_KEY` (32 bytes) without printing them in chat, and upload them safely via `npx wrangler secret put --config wrangler.local.toml`. (`GOOGLE_OAUTH_CLIENT_ID` and `GOOGLE_OAUTH_CLIENT_SECRET` are optional if using Per-User BYO Google OAuth directly in the Web Portal; optionally set `BACKUP_SERVER_URL` if attaching a backup custom domain.)
+7. Deploy the Worker (`npx wrangler deploy --config wrangler.local.toml`), verify `/health`, `/api/config`, and `/` return HTTP 200, and give me clear instructions to connect my Google Sheet on the Web Portal (entering my own OAuth Client ID & Secret if BYO OAuth is enabled) and sign in with the official Bitwarden browser extension / app.
 
 Strict rule: Never store my secrets, Cloudflare account_id, database_id, or OAuth secret in any tracked Git file, and never echo secrets back to chat.
 ```
@@ -61,16 +61,17 @@ Strict rule: Never store my secrets, Cloudflare account_id, database_id, or OAut
 
 ## Option B — Connect to an Existing Shared Worker URL (1 Minute)
 
-If someone already gave you a working **Hugo Password Manager** server URL (for example, from your team or family admin), you do **not** need to deploy anything! Just paste this short prompt:
+If you want to connect to the public instance (**`https://pass.idma.dev`**, backup: **`https://pass2.idma.dev`**) or another shared **Hugo Password Manager** server URL, you do **not** need to deploy Cloudflare infrastructure! Just paste this short prompt so your AI walks you through creating your own Google OAuth Client ID & connecting Bitwarden:
 
 ```text
-I was given a shared Hugo Password Manager server URL: <PASTE_SERVER_URL_HERE>
+I want to connect to Hugo Password Manager at: https://pass.idma.dev (backup: https://pass2.idma.dev)
+# Or replace with my team's shared server URL
 Reference docs: https://github.com/iDMA-dev/SheetWarden/blob/main/docs/en/CONNECT_BITWARDEN_CLIENTS.md
 
 Please walk me through:
-1. Signing in with my personal Google Drive on the Web Portal and creating a dedicated folder + Google Sheet for my vault.
-2. Installing the official Bitwarden browser extension (Chrome/Edge/Firefox) and desktop app (Windows/macOS), switching it to Self-hosted with this Server URL, and creating my account using the same Google email.
-3. Switching KDF algorithm to Argon2id and optionally enabling 2FA TOTP for extra security.
+1. Creating my own Google Cloud OAuth 2.0 Web Client (with drive.file scope and Authorized Redirect URIs for both primary and backup URLs shown on the portal), entering my Client ID & Secret in the portal, and creating a dedicated folder + Google Sheet on my personal Google Drive.
+2. Installing the official Bitwarden browser extension (Chrome/Edge/Firefox) and desktop app (Windows/macOS), switching it to Self-hosted with the primary Server URL, and creating my account using the same Google email.
+3. Switching KDF algorithm to Argon2id and optionally enabling 2FA TOTP for extra security (plus how to switch to the Backup Server URL if needed).
 ```
 
 ---

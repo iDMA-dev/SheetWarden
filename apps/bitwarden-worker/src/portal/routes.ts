@@ -20,6 +20,7 @@ import { GoogleSheetsBitwardenAdapter } from '../storage/google-sheets.js';
 import type {
   BitwardenWorkerEnv,
   KVStore,
+  OAuthStateRecord,
   PortalSessionRecord,
   UserStorageBinding,
 } from '../types.js';
@@ -78,6 +79,41 @@ function buildCookieHeader(value: string, maxAge: number, isHttps: boolean): str
 
 function oauthRefreshAad(email: string): string {
   return `hugo-bw:oauth-rt:v1:${email}`;
+}
+
+function oauthClientSecretAad(email: string): string {
+  return `hugo-bw:oauth-cs:v1:${email}`;
+}
+
+function oauthStateSecretAad(state: string): string {
+  return `hugo-bw:oauth-state-cs:v1:${state}`;
+}
+
+export async function resolveUserOAuthCredentials(
+  env: BitwardenWorkerEnv,
+  record: {
+    email: string;
+    oauthClientId?: string;
+    encryptedOAuthClientSecret?: string;
+  },
+): Promise<{ clientId: string; clientSecret: string; mode: 'byo' | 'server' }> {
+  if (record.oauthClientId && record.encryptedOAuthClientSecret) {
+    const clientSecret = await decryptAtRest(
+      env.SERVER_ENC_KEY,
+      record.encryptedOAuthClientSecret,
+      oauthClientSecretAad(record.email.trim().toLowerCase()),
+    );
+    return {
+      clientId: record.oauthClientId,
+      clientSecret,
+      mode: 'byo',
+    };
+  }
+  return {
+    clientId: env.GOOGLE_OAUTH_CLIENT_ID ?? '',
+    clientSecret: env.GOOGLE_OAUTH_CLIENT_SECRET ?? '',
+    mode: 'server',
+  };
 }
 
 export async function getUserStorageBinding(
@@ -140,8 +176,7 @@ export function registerPortalRoutes<
       session.encryptedRefreshToken,
       oauthRefreshAad(session.email),
     );
-    const clientId = c.env.GOOGLE_OAUTH_CLIENT_ID ?? '';
-    const clientSecret = c.env.GOOGLE_OAUTH_CLIENT_SECRET ?? '';
+    const { clientId, clientSecret } = await resolveUserOAuthCredentials(c.env, session);
     const tokenRes = await refreshGoogleAccessToken({
       refreshToken,
       clientId,
@@ -158,6 +193,60 @@ export function registerPortalRoutes<
     return c.body(renderPortalHtml());
   });
 
+  app.post('/portal/auth/google/start', async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      clientId?: string;
+      clientSecret?: string;
+    };
+    const clientId = (body.clientId ?? '').trim();
+    const clientSecret = (body.clientSecret ?? '').trim();
+    if (
+      !clientId ||
+      /\s/.test(clientId) ||
+      clientId.length < 10 ||
+      clientId.length > 256
+    ) {
+      return c.json(
+        { error: 'Google OAuth Client ID không hợp lệ (10–256 ký tự, không khoảng trắng).' },
+        400,
+      );
+    }
+    if (
+      !clientSecret ||
+      /\s/.test(clientSecret) ||
+      clientSecret.length < 8 ||
+      clientSecret.length > 256
+    ) {
+      return c.json(
+        { error: 'Google OAuth Client Secret không hợp lệ (8–256 ký tự, không khoảng trắng).' },
+        400,
+      );
+    }
+
+    const kv = c.get('kv');
+    const state = generateRandomToken(24);
+    const encryptedOAuthClientSecret = await encryptAtRest(
+      c.env.SERVER_ENC_KEY,
+      clientSecret,
+      oauthStateSecretAad(state),
+    );
+    const stateRec: OAuthStateRecord = {
+      mode: 'byo',
+      oauthClientId: clientId,
+      encryptedOAuthClientSecret,
+      createdAt: Date.now(),
+    };
+    await kv.put(`bw:oauth:state:${state}`, JSON.stringify(stateRec), {
+      expirationTtl: OAUTH_STATE_TTL_SEC,
+    });
+
+    const url = new URL(c.req.url);
+    const redirectUri = `${url.protocol}//${url.host}/portal/auth/google/callback`;
+    return c.json({
+      authUrl: buildGoogleAuthUrl({ clientId, redirectUri, state }),
+    });
+  });
+
   app.get('/portal/auth/google', async (c) => {
     const clientId = c.env.GOOGLE_OAUTH_CLIENT_ID;
     const clientSecret = c.env.GOOGLE_OAUTH_CLIENT_SECRET;
@@ -165,14 +254,18 @@ export function registerPortalRoutes<
       return c.redirect(
         '/?error=' +
           encodeURIComponent(
-            'Server chưa cấu hình GOOGLE_OAUTH_CLIENT_ID / GOOGLE_OAUTH_CLIENT_SECRET.',
+            'Server chưa bật OAuth dùng chung — vui lòng nhập Google OAuth Client ID & Secret của riêng bạn ở form bên dưới.',
           ),
       );
     }
 
     const kv = c.get('kv');
     const state = generateRandomToken(24);
-    await kv.put(`bw:oauth:state:${state}`, '1', {
+    const stateRec: OAuthStateRecord = {
+      mode: 'server',
+      createdAt: Date.now(),
+    };
+    await kv.put(`bw:oauth:state:${state}`, JSON.stringify(stateRec), {
       expirationTtl: OAUTH_STATE_TTL_SEC,
     });
 
@@ -194,14 +287,35 @@ export function registerPortalRoutes<
 
     const kv = c.get('kv');
     const stateKey = `bw:oauth:state:${state}`;
-    const validState = await kv.get(stateKey);
-    if (!validState) {
+    const validStateRaw = await kv.get(stateKey);
+    if (!validStateRaw) {
       return c.redirect('/?error=' + encodeURIComponent('OAuth state không hợp lệ hoặc đã hết hạn.'));
     }
     await kv.delete(stateKey);
 
-    const clientId = c.env.GOOGLE_OAUTH_CLIENT_ID ?? '';
-    const clientSecret = c.env.GOOGLE_OAUTH_CLIENT_SECRET ?? '';
+    let stateRec: OAuthStateRecord = { mode: 'server', createdAt: 0 };
+    if (validStateRaw !== '1') {
+      try {
+        stateRec = JSON.parse(validStateRaw) as OAuthStateRecord;
+      } catch {
+        return c.redirect('/?error=' + encodeURIComponent('OAuth state bị hỏng.'));
+      }
+    }
+
+    let clientId = c.env.GOOGLE_OAUTH_CLIENT_ID ?? '';
+    let clientSecret = c.env.GOOGLE_OAUTH_CLIENT_SECRET ?? '';
+    if (stateRec.mode === 'byo') {
+      if (!stateRec.oauthClientId || !stateRec.encryptedOAuthClientSecret) {
+        return c.redirect('/?error=' + encodeURIComponent('Thiếu thông tin BYO OAuth Client trong state.'));
+      }
+      clientId = stateRec.oauthClientId;
+      clientSecret = await decryptAtRest(
+        c.env.SERVER_ENC_KEY,
+        stateRec.encryptedOAuthClientSecret,
+        oauthStateSecretAad(state),
+      );
+    }
+
     const reqUrl = new URL(c.req.url);
     const redirectUri = `${reqUrl.protocol}//${reqUrl.host}/portal/auth/google/callback`;
 
@@ -226,7 +340,14 @@ export function registerPortalRoutes<
     }
 
     const existingBinding = await getUserStorageBinding(kv, exchanged.email);
-    let encryptedRefreshToken = existingBinding?.encryptedRefreshToken;
+    const nextOAuthClientId = stateRec.mode === 'byo' ? clientId : undefined;
+    const sameOAuthClient =
+      existingBinding !== null &&
+      (existingBinding.oauthClientId ?? '') === (nextOAuthClientId ?? '');
+
+    let encryptedRefreshToken = sameOAuthClient
+      ? existingBinding.encryptedRefreshToken
+      : undefined;
     if (exchanged.refreshToken) {
       encryptedRefreshToken = await encryptAtRest(
         c.env.SERVER_ENC_KEY,
@@ -244,10 +365,21 @@ export function registerPortalRoutes<
       );
     }
 
-    // Update stored binding's refresh token if user re-authenticated
+    const encryptedOAuthClientSecret =
+      stateRec.mode === 'byo'
+        ? await encryptAtRest(
+            c.env.SERVER_ENC_KEY,
+            clientSecret,
+            oauthClientSecretAad(exchanged.email),
+          )
+        : undefined;
+
+    // Update stored binding's refresh token / OAuth client credentials if re-authenticated
     if (existingBinding && exchanged.refreshToken) {
       await saveUserStorageBinding(kv, {
         ...existingBinding,
+        oauthClientId: nextOAuthClientId,
+        encryptedOAuthClientSecret,
         encryptedRefreshToken,
         updatedAt: new Date().toISOString(),
       });
@@ -258,6 +390,8 @@ export function registerPortalRoutes<
     const session: PortalSessionRecord = {
       sessionId: sid,
       email: exchanged.email,
+      oauthClientId: nextOAuthClientId,
+      encryptedOAuthClientSecret,
       encryptedRefreshToken,
       createdAt: now,
       expiresAt: now + PORTAL_SESSION_TTL_SEC * 1000,
@@ -274,20 +408,33 @@ export function registerPortalRoutes<
   });
 
   app.get('/portal/api/me', async (c) => {
+    const serverOAuthEnabled = Boolean(
+      c.env.GOOGLE_OAUTH_CLIENT_ID && c.env.GOOGLE_OAUTH_CLIENT_SECRET,
+    );
+    const backupServerUrl = c.env.BACKUP_SERVER_URL?.trim() || null;
+
     const cookies = parseCookieHeader(c.req.header('Cookie'));
     const sid = cookies[PORTAL_COOKIE_NAME];
     if (!sid) {
-      return c.json({ authenticated: false });
+      return c.json({
+        authenticated: false,
+        serverOAuthEnabled,
+        backupServerUrl,
+      });
     }
     const kv = c.get('kv');
     const raw = await kv.get(`bw:portal:sid:${sid}`);
     if (!raw) {
-      return c.json({ authenticated: false });
+      return c.json({
+        authenticated: false,
+        serverOAuthEnabled,
+        backupServerUrl,
+      });
     }
     const session = JSON.parse(raw) as PortalSessionRecord;
     const binding = await getUserStorageBinding(kv, session.email);
 
-    // Strip encryptedRefreshToken before returning to frontend!
+    // Strip encryptedRefreshToken and encryptedOAuthClientSecret before returning to frontend!
     const safeBinding = binding
       ? {
           email: binding.email,
@@ -297,19 +444,32 @@ export function registerPortalRoutes<
           spreadsheetName: binding.spreadsheetName,
           folderId: binding.folderId,
           folderName: binding.folderName,
+          oauthMode: binding.oauthClientId ? 'byo' : 'server',
           createdAt: binding.createdAt,
           updatedAt: binding.updatedAt,
         }
       : null;
 
+    const oauthMode = session.oauthClientId ? 'byo' : 'server';
+    const oauthClientIdPreview = session.oauthClientId
+      ? `${session.oauthClientId.slice(0, 16)}...`
+      : null;
+
     return c.json({
       authenticated: true,
       email: session.email,
+      oauthMode,
+      oauthClientIdPreview,
+      serverOAuthEnabled,
+      backupServerUrl,
       binding: safeBinding,
       pickerConfig: {
-        enabled: Boolean(c.env.GOOGLE_PICKER_API_KEY && c.env.GOOGLE_OAUTH_CLIENT_ID),
+        enabled: Boolean(
+          c.env.GOOGLE_PICKER_API_KEY &&
+            (session.oauthClientId || c.env.GOOGLE_OAUTH_CLIENT_ID),
+        ),
         apiKey: c.env.GOOGLE_PICKER_API_KEY || undefined,
-        clientId: c.env.GOOGLE_OAUTH_CLIENT_ID || undefined,
+        clientId: session.oauthClientId || c.env.GOOGLE_OAUTH_CLIENT_ID || undefined,
         appId: c.env.GOOGLE_APP_ID || undefined,
       },
     });
@@ -376,11 +536,12 @@ export function registerPortalRoutes<
     );
     const encKey =
       c.env.ENCRYPT_SHEET_AT_REST !== 'false' ? c.env.SERVER_ENC_KEY : undefined;
+    const oauth = await resolveUserOAuthCredentials(c.env, auth.session);
 
     const adapter = new GoogleSheetsBitwardenAdapter({
       authMode: 'oauth-refresh',
-      oauthClientId: c.env.GOOGLE_OAUTH_CLIENT_ID ?? '',
-      oauthClientSecret: c.env.GOOGLE_OAUTH_CLIENT_SECRET ?? '',
+      oauthClientId: oauth.clientId,
+      oauthClientSecret: oauth.clientSecret,
       refreshToken,
       userEmail: auth.session.email,
       spreadsheetId: createdSheet.id,
@@ -400,6 +561,8 @@ export function registerPortalRoutes<
       spreadsheetName: createdSheet.name,
       folderId: targetFolderId,
       folderName: targetFolderName,
+      oauthClientId: auth.session.oauthClientId,
+      encryptedOAuthClientSecret: auth.session.encryptedOAuthClientSecret,
       encryptedRefreshToken: auth.session.encryptedRefreshToken,
       createdAt: existing?.createdAt ?? nowIso,
       updatedAt: nowIso,
@@ -459,11 +622,12 @@ export function registerPortalRoutes<
     );
     const encKey =
       c.env.ENCRYPT_SHEET_AT_REST !== 'false' ? c.env.SERVER_ENC_KEY : undefined;
+    const oauth = await resolveUserOAuthCredentials(c.env, auth.session);
 
     const adapter = new GoogleSheetsBitwardenAdapter({
       authMode: 'oauth-refresh',
-      oauthClientId: c.env.GOOGLE_OAUTH_CLIENT_ID ?? '',
-      oauthClientSecret: c.env.GOOGLE_OAUTH_CLIENT_SECRET ?? '',
+      oauthClientId: oauth.clientId,
+      oauthClientSecret: oauth.clientSecret,
       refreshToken,
       userEmail: auth.session.email,
       spreadsheetId: meta.id,
@@ -483,6 +647,8 @@ export function registerPortalRoutes<
       spreadsheetName: meta.name,
       folderId,
       folderName,
+      oauthClientId: auth.session.oauthClientId,
+      encryptedOAuthClientSecret: auth.session.encryptedOAuthClientSecret,
       encryptedRefreshToken: auth.session.encryptedRefreshToken,
       createdAt: existing?.createdAt ?? nowIso,
       updatedAt: nowIso,

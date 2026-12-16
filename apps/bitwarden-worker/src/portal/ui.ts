@@ -4,7 +4,7 @@ export function renderPortalHtml(): string {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SheetWarden — BYO Google Sheet Vault (Bitwarden-Compatible)</title>
+  <title>Hugo Password Manager — BYO Google Sheet Vault (Bitwarden-Compatible)</title>
   <style>
     :root {
       --bg: #0b1020;
@@ -210,15 +210,40 @@ export function renderPortalHtml(): string {
       color: #fff;
       border-color: var(--primary);
     }
+    details.guide {
+      background: #0d1427;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 16px;
+      margin-top: 14px;
+    }
+    details.guide summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 14px;
+      color: #93c5fd;
+    }
+    details.guide ol {
+      margin: 10px 0 4px 18px;
+      padding: 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    details.guide li { margin-bottom: 6px; }
+    .divider {
+      border-top: 1px solid var(--border);
+      margin: 18px 0;
+      padding-top: 16px;
+    }
   </style>
 </head>
 <body>
   <div class="container">
     <div class="header">
       <div class="brand">
-        <div class="logo">S</div>
+        <div class="logo">H</div>
         <div>
-          <h1>SheetWarden — BYO Google Sheet Vault</h1>
+          <h1>Hugo Password Manager — BYO Google Sheet Vault</h1>
           <p class="subtitle">
             Open-Source Zero-Knowledge Vault • Dữ liệu lưu trên Google Drive của chính bạn •
             <a href="https://github.com/iDMA-dev/SheetWarden" target="_blank" rel="noopener" style="color:#93c5fd;">GitHub Source ↗</a>
@@ -226,6 +251,7 @@ export function renderPortalHtml(): string {
         </div>
       </div>
       <div id="headerActions" class="row hidden" style="margin-top:0">
+        <span id="oauthModeBadge" class="badge ok hidden"></span>
         <span id="userBadge" class="badge"></span>
         <button class="btn btn-secondary" id="logoutBtn">Đăng xuất Portal</button>
       </div>
@@ -235,16 +261,16 @@ export function renderPortalHtml(): string {
 
     <!-- Màn hình chưa đăng nhập Google -->
     <div id="guestView" class="card">
-      <h2>🔐 Kết nối Google Drive của bạn</h2>
+      <h2>🔐 Kết nối Google Drive với OAuth App của chính bạn</h2>
       <p style="color: var(--muted); margin-top: 6px;">
-        Mỗi người dùng tự kết nối tài khoản Google và chọn <strong>thư mục + file Google Sheet riêng</strong> trên Drive của mình.
-        Mọi mật khẩu được mã hóa bởi app Bitwarden ngay trên máy bạn — chủ server không thể đọc được dữ liệu của bạn.
+        Mỗi người dùng tự dùng <strong>Google OAuth Client ID &amp; Secret riêng</strong> và chọn <strong>thư mục + file Google Sheet trên Drive của chính mình</strong>.
+        Màn hình xác nhận của Google chỉ hiện tên App do chính bạn tạo (không giới hạn 100 người dùng), và mọi mật khẩu đều được mã hóa Zero-Knowledge ngay trên app Bitwarden.
       </p>
 
       <div class="grid">
         <div class="step-box">
-          <strong>Bước 1: Kết nối Google Drive</strong>
-          <p>Chỉ xin quyền <code>drive.file</code> (chỉ thấy file/thư mục do app tạo hoặc bạn chọn).</p>
+          <strong>Bước 1: Tạo OAuth Client riêng</strong>
+          <p>Lấy Client ID &amp; Secret miễn phí trên Google Cloud Console với quyền tối thiểu <code>drive.file</code>.</p>
         </div>
         <div class="step-box">
           <strong>Bước 2: Chọn thư mục &amp; Sheet</strong>
@@ -256,8 +282,42 @@ export function renderPortalHtml(): string {
         </div>
       </div>
 
-      <div class="row" style="margin-top: 22px;">
-        <a href="/portal/auth/google" class="btn btn-primary">Đăng nhập bằng Google Drive</a>
+      <label>Authorized Redirect URI (dán URL này vào Google Cloud Console của bạn)</label>
+      <div class="code-box">
+        <span id="redirectUriText"></span>
+        <button id="copyRedirectBtn" type="button" class="btn btn-secondary" style="padding:6px 12px;font-size:12px;">Copy</button>
+      </div>
+
+      <div id="backupRedirectBlock" class="hidden">
+        <label>Backup Redirect URI (thêm thêm để dự phòng khi dùng Server dự phòng)</label>
+        <div class="code-box">
+          <span id="backupRedirectUriText"></span>
+          <button id="copyBackupRedirectBtn" type="button" class="btn btn-secondary" style="padding:6px 12px;font-size:12px;">Copy</button>
+        </div>
+      </div>
+
+      <details class="guide">
+        <summary>📖 Hướng dẫn nhanh 1 phút lấy Google OAuth Client ID &amp; Secret của riêng bạn</summary>
+        <ol>
+          <li>Mở <a href="https://console.cloud.google.com/" target="_blank" rel="noopener" style="color:#93c5fd;">Google Cloud Console</a> → tạo 1 Project mới (miễn phí).</li>
+          <li>Vào <strong>APIs &amp; Services → Library</strong> → bật cả <strong>Google Drive API</strong> và <strong>Google Sheets API</strong>.</li>
+          <li>Vào <strong>APIs &amp; Services → OAuth consent screen</strong> → chọn <strong>External</strong> → thêm đúng 3 scope <code>openid</code>, <code>email</code>, <code>https://www.googleapis.com/auth/drive.file</code> → thêm Gmail của bạn vào <strong>Test users</strong> (không cần xin Google duyệt App).</li>
+          <li>Vào <strong>Credentials → Create Credentials → OAuth client ID</strong> (loại <strong>Web application</strong>) → dán <strong>Authorized Redirect URI</strong> ở trên vào → copy <strong>Client ID</strong> và <strong>Client Secret</strong> xuống bên dưới.</li>
+        </ol>
+      </details>
+
+      <label for="byoClientId">Google OAuth Client ID</label>
+      <input id="byoClientId" type="text" placeholder="123456789-xxxx.apps.googleusercontent.com" />
+
+      <label for="byoClientSecret">Google OAuth Client Secret (mã hóa AES-256-GCM theo email của bạn, xóa sạch khi Ngắt kết nối)</label>
+      <input id="byoClientSecret" type="password" autocomplete="off" placeholder="GOCSPX-..." />
+
+      <div class="row" style="margin-top: 18px;">
+        <button id="byoStartBtn" type="button" class="btn btn-primary">Đăng nhập bằng Google OAuth của riêng bạn</button>
+      </div>
+
+      <div id="serverOAuthSection" class="divider hidden">
+        <a href="/portal/auth/google" class="btn btn-secondary">Hoặc dùng nhanh OAuth chung của Server</a>
       </div>
     </div>
 
@@ -347,6 +407,14 @@ export function renderPortalHtml(): string {
           <button id="copyUrlBtn" class="btn btn-secondary" style="padding:6px 12px;font-size:12px;">Copy</button>
         </div>
 
+        <div id="backupServerUrlBlock" class="hidden">
+          <label>Backup Server URL (dùng khi Server chính gặp sự cố)</label>
+          <div class="code-box">
+            <span id="backupServerUrlText"></span>
+            <button id="copyBackupUrlBtn" class="btn btn-secondary" style="padding:6px 12px;font-size:12px;">Copy</button>
+          </div>
+        </div>
+
         <label>Email dùng để Tạo tài khoản / Đăng nhập trên Bitwarden</label>
         <div class="code-box">
           <span id="bitwardenEmailText"></span>
@@ -414,11 +482,32 @@ export function renderPortalHtml(): string {
     function renderState(me) {
       currentState = me;
       $('serverUrlText').textContent = window.location.origin;
+      $('redirectUriText').textContent = window.location.origin + '/portal/auth/google/callback';
+
+      const backupUrl = me.backupServerUrl && me.backupServerUrl !== window.location.origin
+        ? me.backupServerUrl
+        : null;
+      if (backupUrl) {
+        $('backupRedirectBlock').classList.remove('hidden');
+        $('backupRedirectUriText').textContent = backupUrl + '/portal/auth/google/callback';
+        $('backupServerUrlBlock').classList.remove('hidden');
+        $('backupServerUrlText').textContent = backupUrl;
+      } else {
+        $('backupRedirectBlock').classList.add('hidden');
+        $('backupServerUrlBlock').classList.add('hidden');
+      }
+
+      if (me.serverOAuthEnabled) {
+        $('serverOAuthSection').classList.remove('hidden');
+      } else {
+        $('serverOAuthSection').classList.add('hidden');
+      }
 
       if (!me.authenticated) {
         $('guestView').classList.remove('hidden');
         $('authedView').classList.add('hidden');
         $('headerActions').classList.add('hidden');
+        $('oauthModeBadge').classList.add('hidden');
         return;
       }
 
@@ -427,6 +516,8 @@ export function renderPortalHtml(): string {
       $('headerActions').classList.remove('hidden');
       $('userBadge').textContent = me.email;
       $('bitwardenEmailText').textContent = me.email;
+      $('oauthModeBadge').classList.remove('hidden');
+      $('oauthModeBadge').textContent = me.oauthMode === 'byo' ? 'Own Google OAuth' : 'Server OAuth';
 
       if (me.pickerConfig && me.pickerConfig.enabled) {
         $('pickerBtn').classList.remove('hidden');
@@ -544,9 +635,43 @@ export function renderPortalHtml(): string {
       renderState({ authenticated: false });
     });
 
+    $('copyRedirectBtn').addEventListener('click', () => {
+      navigator.clipboard.writeText($('redirectUriText').textContent);
+      showToast('Đã copy Authorized Redirect URI!');
+    });
+    $('copyBackupRedirectBtn').addEventListener('click', () => {
+      navigator.clipboard.writeText($('backupRedirectUriText').textContent);
+      showToast('Đã copy Backup Redirect URI!');
+    });
+
+    $('byoStartBtn').addEventListener('click', async () => {
+      const btn = $('byoStartBtn');
+      const clientId = $('byoClientId').value.trim();
+      const clientSecret = $('byoClientSecret').value.trim();
+      if (!clientId || !clientSecret) {
+        showToast('Vui lòng nhập đầy đủ Google OAuth Client ID và Client Secret.', false);
+        return;
+      }
+      btn.disabled = true;
+      try {
+        const res = await api('/portal/auth/google/start', {
+          method: 'POST',
+          body: JSON.stringify({ clientId, clientSecret }),
+        });
+        window.location.href = res.authUrl;
+      } catch (e) {
+        showToast(e.message, false);
+        btn.disabled = false;
+      }
+    });
+
     $('copyUrlBtn').addEventListener('click', () => {
       navigator.clipboard.writeText($('serverUrlText').textContent);
       showToast('Đã copy Server URL!');
+    });
+    $('copyBackupUrlBtn').addEventListener('click', () => {
+      navigator.clipboard.writeText($('backupServerUrlText').textContent);
+      showToast('Đã copy Backup Server URL!');
     });
     $('copyEmailBtn').addEventListener('click', () => {
       navigator.clipboard.writeText($('bitwardenEmailText').textContent);

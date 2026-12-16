@@ -49,8 +49,8 @@ Hãy thực hiện lần lượt các bước sau:
    - Cấu hình OAuth Consent Screen với đúng 3 scope: `openid`, `email`, và `https://www.googleapis.com/auth/drive.file` (và thêm email của mình vào Test users nếu app đang ở trạng thái Testing).
    - Tạo OAuth 2.0 Web Client ID với Authorized redirect URI là:
      `https://<tên-worker>.workers.dev/portal/auth/google/callback`
-6. Tạo ngẫu nhiên `JWT_SECRET` (48 bytes) và `SERVER_ENC_KEY` (32 bytes) mà KHÔNG in nội dung secret lên màn hình chat, sau đó hướng dẫn/nạp `JWT_SECRET`, `SERVER_ENC_KEY`, `GOOGLE_OAUTH_CLIENT_ID`, và `GOOGLE_OAUTH_CLIENT_SECRET` lên Cloudflare qua `npx wrangler secret put --config wrangler.local.toml`.
-7. Chạy `npx wrangler deploy --config wrangler.local.toml`, kiểm tra `/health`, `/api/config`, và `/` đều trả về HTTP 200, rồi hướng dẫn mình cách đăng nhập Google trên Web Portal và kết nối Extension / App Bitwarden chính chủ.
+6. Tạo ngẫu nhiên `JWT_SECRET` (48 bytes) và `SERVER_ENC_KEY` (32 bytes) mà KHÔNG in nội dung secret lên màn hình chat, sau đó nạp `JWT_SECRET` và `SERVER_ENC_KEY` lên Cloudflare qua `npx wrangler secret put --config wrangler.local.toml`. (Cặp `GOOGLE_OAUTH_CLIENT_ID` và `GOOGLE_OAUTH_CLIENT_SECRET` là tùy chọn nếu dùng Per-User BYO Google OAuth trực tiếp trên Web Portal; có thể đặt thêm `BACKUP_SERVER_URL` nếu gắn tên miền dự phòng.)
+7. Chạy `npx wrangler deploy --config wrangler.local.toml`, kiểm tra `/health`, `/api/config`, và `/` đều trả về HTTP 200, rồi hướng dẫn mình cách nhập OAuth Client ID / Secret trên Web Portal (nếu bật BYO OAuth), kết nối Google Sheet và đăng nhập Extension / App Bitwarden chính chủ.
 
 Quy tắc bảo mật bắt buộc: Không bao giờ lưu secret, Cloudflare account_id, database_id hay OAuth secret vào bất kỳ file nào được Git theo dõi, và không in secret ra khung chat.
 ```
@@ -61,16 +61,17 @@ Quy tắc bảo mật bắt buộc: Không bao giờ lưu secret, Cloudflare acc
 
 ## Cách B — Kết nối vào link Worker có sẵn của Admin/Team (Chỉ 1 phút)
 
-Nếu bạn đã được người thân, quản trị viên team hoặc bạn bè gửi cho sẵn **đường link Cloudflare Worker dùng chung**, bạn **không cần cài đặt Cloudflare hay Google Cloud gì cả**. Chỉ cần gửi cho AI đoạn Prompt ngắn sau:
+Nếu bạn muốn dùng ngay máy chủ công khai (**`https://pass.idma.dev`**, dự phòng: **`https://pass2.idma.dev`**) hoặc một link **Hugo Password Manager** có sẵn, bạn **không cần cài đặt Cloudflare hay chạy Wrangler gì cả**. Chỉ cần gửi cho AI đoạn Prompt ngắn sau để AI hướng dẫn bạn tự tạo Google OAuth Client ID riêng và kết nối Bitwarden:
 
 ```text
-Mình được cấp sẵn đường link server Hugo Password Manager dùng chung: <DÁN_LINK_WORKER_VÀO_ĐÂY>
+Mình muốn kết nối Hugo Password Manager tại: https://pass.idma.dev (dự phòng: https://pass2.idma.dev)
+# Hoặc thay bằng link Worker dùng chung của nhóm bạn
 Tài liệu tham khảo: https://github.com/iDMA-dev/SheetWarden/blob/main/docs/vi/CONNECT_BITWARDEN_CLIENTS.md
 
 Hãy hướng dẫn mình từng bước thật dễ hiểu để:
-1. Đăng nhập tài khoản Google cá nhân trên Web Portal của link trên và tạo Thư mục + Google Sheet riêng trên Google Drive của mình.
-2. Cài đặt Extension Bitwarden chính chủ (Chrome/Edge/Firefox) hoặc App trên Windows/macOS/điện thoại, chuyển chế độ sang Self-hosted với link Server trên, và tạo tài khoản bằng đúng email Google vừa kết nối.
-3. Chuyển KDF sang Argon2id và hướng dẫn mình bật bảo mật 2 lớp (2FA TOTP) nếu cần.
+1. Tạo Google Cloud OAuth 2.0 Web Client của riêng mình (bật scope drive.file và điền đủ Authorized Redirect URI của cả link chính lẫn link dự phòng hiển thị trên Portal), dán Client ID & Secret vào Web Portal và tạo Thư mục + Google Sheet riêng trên Google Drive cá nhân.
+2. Cài đặt Extension Bitwarden chính chủ (Chrome/Edge/Firefox) hoặc App trên Windows/macOS/điện thoại, chuyển chế độ sang Self-hosted với Server URL chính, và tạo tài khoản bằng đúng email Google vừa kết nối.
+3. Chuyển KDF sang Argon2id, hướng dẫn bật 2FA TOTP nếu cần, và cách đổi sang Backup Server URL khi tên miền chính bảo trì.
 ```
 
 ---

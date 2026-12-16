@@ -27,6 +27,7 @@ export interface BitwardenWorkerEnv {
   SERVER_ENC_KEY: string;
   STORAGE_MODE?: string;
   ENCRYPT_SHEET_AT_REST?: string;
+  BACKUP_SERVER_URL?: string;
   ALLOWED_EMAILS?: string;
   ALLOWED_EMAIL?: string;
   GOOGLE_OAUTH_CLIENT_ID?: string;
@@ -46,6 +47,8 @@ export interface UserStorageBinding {
   spreadsheetName: string;
   folderId?: string;
   folderName?: string;
+  oauthClientId?: string;
+  encryptedOAuthClientSecret?: string;
   encryptedRefreshToken?: string;
   createdAt: string;
   updatedAt: string;
@@ -54,9 +57,18 @@ export interface UserStorageBinding {
 export interface PortalSessionRecord {
   sessionId: string;
   email: string;
+  oauthClientId?: string;
+  encryptedOAuthClientSecret?: string;
   encryptedRefreshToken: string;
   createdAt: number;
   expiresAt: number;
+}
+
+export interface OAuthStateRecord {
+  mode: 'server' | 'byo';
+  oauthClientId?: string;
+  encryptedOAuthClientSecret?: string;
+  createdAt: number;
 }
 
 export interface BwUserRecord {

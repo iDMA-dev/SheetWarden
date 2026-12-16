@@ -18,7 +18,7 @@ Vì dữ liệu mật khẩu của mỗi người được lưu vào **Google Sh
 
 | Mô hình | Cách hoạt động | Chi phí Free Tier & Độ an toàn | Phù hợp với ai? |
 | :--- | :--- | :--- | :--- |
-| **1. Dùng chung 1 link Worker** | 1 người quản trị deploy **duy nhất 1 Worker URL** và chia sẻ link cho người thân, team hoặc cộng đồng. Mỗi người tự đăng nhập Google của mình trên Portal để chọn/tạo Google Sheet trên **Drive riêng của họ**. | Chạy gọn trong gói Cloudflare Free (**5 triệu lượt đọc D1/ngày**, **100.000 lượt ghi D1/ngày**, **100.000 request Worker/ngày**). Chuẩn Zero-Knowledge đảm bảo **kể cả chủ server Worker cũng không thể giải mã mật khẩu của người dùng**. *(Lưu ý: Google OAuth ở chế độ Testing cho tối đa 100 email; muốn mở rộng không giới hạn thì bấm Publish App.)* | Bạn bè, gia đình, đội nhóm không muốn tự cài đặt hạ tầng. |
+| **1. Dùng chung Server công khai / Worker chia sẻ** | Dùng ngay máy chủ công khai ([`https://pass.idma.dev`](https://pass.idma.dev), dự phòng [`https://pass2.idma.dev`](https://pass2.idma.dev)) hoặc 1 Worker URL chung cho cả nhóm. Với **Per-User BYO Google OAuth**, mỗi người tự nhập Google Cloud Client ID & Secret riêng (`drive.file`) và lưu Vault trên **Google Drive của chính mình**. | Chạy gọn trong gói Cloudflare Free (**5 triệu lượt đọc D1/ngày**, **100.000 lượt ghi D1/ngày**, **100.000 request Worker/ngày**). **Không giới hạn số người dùng** (vượt giới hạn 100 email của Google Testing mode và không cần tin tưởng OAuth consent screen của người khác). Chuẩn Zero-Knowledge đảm bảo **chủ server cũng không thể đọc mật khẩu**. | Người dùng cá nhân, cộng đồng, đội nhóm muốn dùng ngay mà vẫn tự chủ OAuth & Google Drive. |
 | **2. Tự deploy Worker riêng (Self-host độc lập)** | Mỗi người tự triển khai 1 bản Worker + Cloudflare D1 lên **tài khoản Cloudflare miễn phí của riêng họ** và tạo Google OAuth App riêng. | **Độc lập 100%**, tự kiểm soát hoàn toàn mã nguồn và độ ổn định, không phụ thuộc server của bất kỳ ai. Hoàn toàn miễn phí trên gói Cloudflare Free. | Lập trình viên, người đề cao tự chủ tuyệt đối hoặc công ty triển khai nội bộ. |
 
 ---
@@ -29,8 +29,8 @@ Mọi người đều có thể kiểm tra từng dòng mã nguồn đang chạy
 
 1. **Mã hóa đầu cuối ngay trên thiết bị (Zero-Knowledge):** Ứng dụng Bitwarden chính chủ mã hóa toàn bộ Vault Key, tiêu đề, đường dẫn website, tên đăng nhập, mật khẩu, ghi chú và mã 2FA **ngay trên trình duyệt hoặc điện thoại của bạn** trước khi gửi lên mạng. Chủ server Cloudflare Worker hay Google đều không thể đọc được mật khẩu.
 2. **Dữ liệu nằm trên Google Drive của chính bạn:** Mỗi người dùng tự đăng nhập trên Web Portal (`/`), tự tạo hoặc chọn thư mục & Google Sheet trên **Google Drive cá nhân**, và có thể ngắt kết nối bất kỳ lúc nào (`POST /portal/api/disconnect`).
-3. **Quyền Google tối thiểu (`drive.file`):** Hệ thống chỉ xin quyền `openid email https://www.googleapis.com/auth/drive.file` — hoàn toàn không đọc, không liệt kê và không thể đụng tới các file khác trên Drive của bạn.
-4. **Mã hóa thêm lớp 2 trước khi ghi vào Sheet (`ENCRYPT_SHEET_AT_REST`):** Các dòng trong các tab `BW_Users`, `BW_Ciphers`, `BW_Folders` được bọc thêm lớp mã hóa `AES-256-GCM` ở phía server trước khi lưu vào Google Sheet.
+3. **Quyền Google tối thiểu (`drive.file`) & BYO OAuth Client ID riêng:** Hệ thống chỉ xin quyền `openid email https://www.googleapis.com/auth/drive.file` — hoàn toàn không đọc, không liệt kê và không thể đụng tới các file khác trên Drive của bạn. Người dùng có thể tự nhập **Google Cloud OAuth Client ID & Secret của chính mình** ngay trên Web Portal (được mã hóa `AES-256-GCM` trên server), không cần đi qua màn hình xác thực OAuth của chủ server.
+4. **Mã hóa thêm lớp 2 (`ENCRYPT_SHEET_AT_REST`) & Tên miền dự phòng (`BACKUP_SERVER_URL`):** Các dòng trong các tab `BW_Users`, `BW_Ciphers`, `BW_Folders` được bọc thêm lớp mã hóa `AES-256-GCM` trước khi lưu vào Google Sheet; ngoài ra server hỗ trợ khai báo `BACKUP_SERVER_URL` (ví dụ `https://pass2.idma.dev` song song với `https://pass.idma.dev`) dùng chung D1 và Google Sheet để chuyển đổi ngay nếu tên miền chính gặp sự cố.
 5. **Không lộ thông tin mật trên GitHub:** Toàn bộ secret (`JWT_SECRET`, `SERVER_ENC_KEY`, `GOOGLE_OAUTH_CLIENT_SECRET`), Cloudflare `account_id` và D1 `database_id` chỉ nằm trong Cloudflare Secrets và file local `wrangler.local.toml` đã được `.gitignore` chặn tuyệt đối.
 
 ---
@@ -69,10 +69,11 @@ Mọi người đều có thể kiểm tra từng dòng mã nguồn đang chạy
    npm install
    npm test
    ```
-2. **Tạo Google OAuth 2.0 Web Client:**
+2. **Tạo Google OAuth 2.0 Web Client (dùng chung cho server hoặc để mỗi người tự nhập trên Portal):**
    - Bật **Google Drive API** và **Google Sheets API** trên Google Cloud Console.
-   - Thêm Authorized Redirect URI: `https://<your-worker>.workers.dev/portal/auth/google/callback`.
+   - Thêm Authorized Redirect URI: `https://<tên-miền-worker>/portal/auth/google/callback` (và link callback của tên miền dự phòng nếu cấu hình `BACKUP_SERVER_URL`).
    - Thêm 3 scope: `openid`, `email`, `https://www.googleapis.com/auth/drive.file`.
+   - Nếu chạy chế độ **Per-User BYO OAuth công khai**, có thể để trống `GOOGLE_OAUTH_CLIENT_ID` và `GOOGLE_OAUTH_CLIENT_SECRET` trên server — mỗi người dùng sẽ tự nhập cặp khóa riêng của họ trên `/`.
 3. **Tạo file cấu hình local & Database Cloudflare D1:**
    ```bash
    cd apps/bitwarden-worker
@@ -89,8 +90,9 @@ Mọi người đều có thể kiểm tra từng dòng mã nguồn đang chạy
 
    npx wrangler secret put JWT_SECRET --config wrangler.local.toml
    npx wrangler secret put SERVER_ENC_KEY --config wrangler.local.toml
-   npx wrangler secret put GOOGLE_OAUTH_CLIENT_ID --config wrangler.local.toml
-   npx wrangler secret put GOOGLE_OAUTH_CLIENT_SECRET --config wrangler.local.toml
+   # Tùy chọn nếu bật Per-User BYO OAuth ngay trên Web Portal:
+   # npx wrangler secret put GOOGLE_OAUTH_CLIENT_ID --config wrangler.local.toml
+   # npx wrangler secret put GOOGLE_OAUTH_CLIENT_SECRET --config wrangler.local.toml
    ```
 5. **Deploy lên Cloudflare:**
    ```bash

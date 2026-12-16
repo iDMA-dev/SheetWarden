@@ -9,6 +9,8 @@ compatibility_date = "2024-12-01"
 # Supported modes: "byo-google-sheets" (multi-user BYO Drive), "google-sheets" (single/shared Service Account), "memory"
 STORAGE_MODE = "byo-google-sheets"
 ENCRYPT_SHEET_AT_REST = "true"
+# Optional backup/failover domain shown on the Web Portal (e.g., "https://pass2.example.com")
+BACKUP_SERVER_URL = ""
 # Optional comma-separated email allowlist (empty = open to any user connecting Google Drive)
 ALLOWED_EMAILS = ""
 # Optional: Google OAuth Web Client ID & Google Picker config (secret GOOGLE_OAUTH_CLIENT_SECRET via `wrangler secret put`)

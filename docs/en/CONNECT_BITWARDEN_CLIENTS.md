@@ -8,13 +8,16 @@ Each user needs about **1 minute** to complete the two steps below so their enti
 
 ## Step 1: Choose a Folder & Google Sheet on the Web Portal
 
-1. Open your browser and visit your **Hugo Password Manager** server URL (for example: `https://sheetwarden.<subdomain>.workers.dev/`).
-2. Click **"Sign in with Google Drive"** → select your Google account and grant the minimal `drive.file` permission.
+1. Open your browser and visit your **Hugo Password Manager** server URL — for example the public instance **`https://pass.idma.dev/`** (backup domain: **`https://pass2.idma.dev/`**) or your own self-hosted Worker URL.
+2. **Sign in using your own Google OAuth Client ID & Secret (recommended for public / privacy-first usage) or Server OAuth (if enabled):**
+   - On the Web Portal, copy the **Authorized Redirect URI** displayed (`https://<server>/portal/auth/google/callback`, plus the **Backup Redirect URI** if listed, e.g. `https://pass2.idma.dev/portal/auth/google/callback`).
+   - In your own [Google Cloud Console](https://console.cloud.google.com/), create/select a project, enable **Google Drive API** and **Google Sheets API**, configure OAuth Consent Screen (`External`, add your own Gmail to **Test users**), and create an **OAuth Client ID (Web application)** with those Redirect URIs.
+   - Paste your **Google OAuth Client ID** and **Google OAuth Client Secret** into the Web Portal and click **"Connect with My Google OAuth"** → grant the minimal `drive.file` permission. *(If the operator enabled server-wide OAuth, you can alternatively click "Sign in with Google (Server OAuth)").*
 3. Choose **one of three options** to set where your vault lives on Google Drive:
    - **Create New Folder & Sheet:** Pick an existing folder or type a new folder name (e.g., `SheetWarden_Vault`) and Sheet name → click **Create Folder & Initialize Sheet**.
    - **Pick Existing Sheet:** Choose from Sheets accessible to this app and click **Connect Selected Sheet**.
    - **Enter Spreadsheet ID:** Paste the URL or ID of a Google Sheet you created → click **Verify & Connect**.
-4. Once status shows **"Connected"**, copy the **Server URL** and **Email** displayed on the portal.
+4. Once status shows **"Connected"**, copy the **Server URL** (and save the **Backup Server URL** such as `https://pass2.idma.dev` if shown — both point to the exact same D1 binding and your Google Sheet if the primary domain is ever unreachable) and **Email** displayed on the portal.
 
 > **Security Note:** All vault tabs inside your Sheet (`BW_Users`, `BW_Ciphers`, `BW_Folders`, `BW_AuditLogs`) contain encrypted ciphertexts (Bitwarden client-side Zero-Knowledge encryption + optional server-side `AES-256-GCM` wrapping), so even if someone opens or downloads the Sheet directly, they cannot read your passwords.
 

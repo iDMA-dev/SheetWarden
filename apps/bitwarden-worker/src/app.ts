@@ -10,6 +10,7 @@ import {
   isEmailAllowedForPortal,
   registerPortalRoutes,
   resolveEmailByUserId,
+  resolveUserOAuthCredentials,
   saveUserStorageBinding,
 } from './portal/routes.js';
 import {
@@ -293,15 +294,18 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
     const encKey = encryptSheet ? c.env.SERVER_ENC_KEY : undefined;
 
     if (binding?.provider === 'google-oauth' && binding.encryptedRefreshToken) {
-      const refreshToken = await decryptAtRest(
-        c.env.SERVER_ENC_KEY,
-        binding.encryptedRefreshToken,
-        oauthRefreshAad(binding.email),
-      );
+      const [refreshToken, oauth] = await Promise.all([
+        decryptAtRest(
+          c.env.SERVER_ENC_KEY,
+          binding.encryptedRefreshToken,
+          oauthRefreshAad(binding.email),
+        ),
+        resolveUserOAuthCredentials(c.env, binding),
+      ]);
       const storage = new GoogleSheetsBitwardenAdapter({
         authMode: 'oauth-refresh',
-        oauthClientId: c.env.GOOGLE_OAUTH_CLIENT_ID ?? '',
-        oauthClientSecret: c.env.GOOGLE_OAUTH_CLIENT_SECRET ?? '',
+        oauthClientId: oauth.clientId,
+        oauthClientSecret: oauth.clientSecret,
         refreshToken,
         userEmail: binding.email,
         spreadsheetId: binding.spreadsheetId,

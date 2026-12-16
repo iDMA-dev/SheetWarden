@@ -8,13 +8,16 @@ Mỗi người dùng chỉ mất khoảng **1 phút** cho các bước dưới �
 
 ## Bước 1: Chọn thư mục & file Google Sheet trên Web Portal
 
-1. Mở trình duyệt và truy cập URL Worker của **Hugo Password Manager** (ví dụ: `https://sheetwarden.<subdomain>.workers.dev/`).
-2. Bấm **"Đăng nhập bằng Google Drive"** → chọn tài khoản Google của bạn và cấp quyền tối thiểu `drive.file`.
+1. Mở trình duyệt và truy cập URL **Hugo Password Manager** — ví dụ máy chủ công khai **`https://pass.idma.dev/`** (tên miền dự phòng: **`https://pass2.idma.dev/`**) hoặc đường link Worker bạn tự deploy.
+2. **Đăng nhập bằng Google OAuth Client ID & Secret của chính bạn (khuyên dùng khi dùng server công khai) hoặc OAuth mặc định của Server (nếu bật):**
+   - Trên Web Portal, bấm copy **Authorized Redirect URI** được hiển thị (`https://<server>/portal/auth/google/callback`, kèm **Backup Redirect URI** nếu có, ví dụ `https://pass2.idma.dev/portal/auth/google/callback`).
+   - Tại [Google Cloud Console](https://console.cloud.google.com/) của bạn, tạo project, bật **Google Drive API** + **Google Sheets API**, cấu hình OAuth Consent Screen (`External`, thêm Gmail của bạn vào **Test users**), và tạo **OAuth Client ID (Web application)** với các Redirect URI vừa copy.
+   - Dán **Google OAuth Client ID** và **Google OAuth Client Secret** vào biểu mẫu trên Web Portal → bấm **"Connect with My Google OAuth"** và cấp quyền tối thiểu `drive.file`. *(Nếu server có bật sẵn OAuth dùng chung, bạn cũng có thể bấm nút đăng nhập qua Server OAuth.)*
 3. Chọn **1 trong 3 cách** để chỉ định nơi lưu trữ trên Google Drive của bạn:
    - **Tạo mới Thư mục & Sheet:** Chọn thư mục có sẵn hoặc nhập tên thư mục mới (vd: `SheetWarden_Vault`) + tên file Sheet → bấm **Tạo Thư mục & Khởi tạo Sheet**.
    - **Chọn Sheet có sẵn:** Chọn từ danh sách các Google Sheet khả dụng rồi bấm **Kết nối Sheet đã chọn**.
    - **Nhập Spreadsheet ID:** Dán URL hoặc ID của Google Sheet bạn đã tạo sẵn → bấm **Kiểm tra & Kết nối**.
-4. Sau khi trạng thái hiện **"Đã kết nối"**, bấm **Copy Server URL** và **Copy Email** hiển thị ngay bên dưới.
+4. Sau khi trạng thái hiện **"Đã kết nối"**, copy **Server URL** (và lưu thêm **Backup Server URL** như `https://pass2.idma.dev` nếu được hiển thị — nếu tên miền chính gặp sự cố, bạn chỉ cần đổi sang link dự phòng là dùng tiếp bình thường vì cùng D1 và Google Sheet) và **Email** hiển thị ngay bên dưới.
 
 > **Lưu ý bảo mật:** Toàn bộ 4 tab `BW_Users`, `BW_Ciphers`, `BW_Folders`, `BW_AuditLogs` bên trong file Google Sheet đều lưu dữ liệu đã mã hóa 2 lớp (Zero-Knowledge ngay từ Bitwarden + lớp bọc `AES-256-GCM` trên server), nên kể cả khi tải file Sheet về vẫn không thể đọc được mật khẩu.
 
