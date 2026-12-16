@@ -102,9 +102,12 @@ describe('AES-256-GCM & Envelope Encryption', () => {
     const decrypted = await decryptAesGcm(key, encoded, aad);
     expect(new TextDecoder().decode(decrypted)).toBe('super-secret');
 
-    // Tamper ciphertext last char
+    // Tamper a non-padding base64url character inside the ciphertext/tag
+    const tamperIdx = encoded.length - 2;
     const tampered =
-      encoded.slice(0, -1) + (encoded.endsWith('A') ? 'B' : 'A');
+      encoded.slice(0, tamperIdx) +
+      (encoded[tamperIdx] === 'A' ? 'B' : 'A') +
+      encoded.slice(tamperIdx + 1);
     await expect(decryptAesGcm(key, tampered, aad)).rejects.toThrow();
 
     // Row-swap attack (valid ciphertext from itm_1 moved into itm_2)
