@@ -61,10 +61,10 @@ Strict rule: Never store my secrets, Cloudflare account_id, database_id, or OAut
 
 ## Option B — Connect to an Existing Shared Worker URL (1 Minute)
 
-If you want to connect to the public instance (**`https://pass.idma.dev`**, backup: **`https://pass2.idma.dev`**) or another shared **Hugo Password Manager** server URL, you do **not** need to deploy Cloudflare infrastructure! Just paste this short prompt so your AI walks you through creating your own Google OAuth Client ID & connecting Bitwarden:
+If you want to connect to the public instance (**`https://pass.idma.dev`**, Cloudflare `workers.dev` backup: **`https://sheetwarden.gafaba.workers.dev`**) or another shared **Hugo Password Manager** server URL, you do **not** need to deploy Cloudflare infrastructure! Just paste this short prompt so your AI walks you through creating your own Google OAuth Client ID & connecting Bitwarden:
 
 ```text
-I want to connect to Hugo Password Manager at: https://pass.idma.dev (backup: https://pass2.idma.dev)
+I want to connect to Hugo Password Manager at: https://pass.idma.dev (backup: https://sheetwarden.gafaba.workers.dev)
 # Or replace with my team's shared server URL
 Reference docs: https://github.com/iDMA-dev/SheetWarden/blob/main/docs/en/CONNECT_BITWARDEN_CLIENTS.md
 

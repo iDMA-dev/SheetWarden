@@ -61,10 +61,10 @@ Quy tắc bảo mật bắt buộc: Không bao giờ lưu secret, Cloudflare acc
 
 ## Cách B — Kết nối vào link Worker có sẵn của Admin/Team (Chỉ 1 phút)
 
-Nếu bạn muốn dùng ngay máy chủ công khai (**`https://pass.idma.dev`**, dự phòng: **`https://pass2.idma.dev`**) hoặc một link **Hugo Password Manager** có sẵn, bạn **không cần cài đặt Cloudflare hay chạy Wrangler gì cả**. Chỉ cần gửi cho AI đoạn Prompt ngắn sau để AI hướng dẫn bạn tự tạo Google OAuth Client ID riêng và kết nối Bitwarden:
+Nếu bạn muốn dùng ngay máy chủ công khai (**`https://pass.idma.dev`**, dự phòng trên `workers.dev` của Cloudflare: **`https://sheetwarden.gafaba.workers.dev`**) hoặc một link **Hugo Password Manager** có sẵn, bạn **không cần cài đặt Cloudflare hay chạy Wrangler gì cả**. Chỉ cần gửi cho AI đoạn Prompt ngắn sau để AI hướng dẫn bạn tự tạo Google OAuth Client ID riêng và kết nối Bitwarden:
 
 ```text
-Mình muốn kết nối Hugo Password Manager tại: https://pass.idma.dev (dự phòng: https://pass2.idma.dev)
+Mình muốn kết nối Hugo Password Manager tại: https://pass.idma.dev (dự phòng: https://sheetwarden.gafaba.workers.dev)
 # Hoặc thay bằng link Worker dùng chung của nhóm bạn
 Tài liệu tham khảo: https://github.com/iDMA-dev/SheetWarden/blob/main/docs/vi/CONNECT_BITWARDEN_CLIENTS.md
 
