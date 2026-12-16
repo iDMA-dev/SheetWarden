@@ -1,20 +1,35 @@
-# SheetWarden
+🌐 **English** | [Tiếng Việt](./README.vi.md)
 
-**SheetWarden** is an open-source, **Zero-Knowledge, Bitwarden-compatible** password vault backend that runs serverlessly on **Cloudflare Workers + Cloudflare D1** and stores each user's encrypted vault inside **their own Google Sheet** (Bring-Your-Own Google Drive Storage).
+# Hugo Password Manager
+
+**Hugo Password Manager** is an open-source, **Zero-Knowledge, Bitwarden-compatible** password vault backend that runs serverlessly on **Cloudflare Workers + Cloudflare D1** and stores each user's encrypted vault inside **their own Google Sheet** (Bring-Your-Own Google Drive Storage).
 
 Connect official open-source Bitwarden clients (**Chrome / Edge / Brave / Firefox extensions, Windows / macOS / Linux desktop apps, iOS / Android mobile apps, and CLI**) with zero custom client builds required.
 
-> **Trademark Notice:** SheetWarden is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Bitwarden, Inc.
+> **Trademark Notice:** Hugo Password Manager is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Bitwarden, Inc.
+
+> **Non-Technical Users (Zero Coding Required):** Want an AI assistant (Google Antigravity, Cursor, Claude Code, Windsurf, or GitHub Copilot) to install and configure everything for you automatically? Follow the **[AI-Assisted Setup Guide](./docs/en/AI_SETUP_GUIDE.md)**.
 
 ---
 
-## Why SheetWarden? (Trust & Zero-Knowledge Guarantees)
+## Shared Server vs. Self-Hosted Worker (Which Should You Use?)
+
+Because each user's vault lives in **their own Google Sheet** and payloads are encrypted locally before upload, Hugo Password Manager supports **both** deployment models cleanly:
+
+| Model | How It Works | Free Tier Capacity & Privacy | Best For |
+| :--- | :--- | :--- | :--- |
+| **1. Shared Cloudflare Worker** | One operator deploys **one** Worker URL and shares it with family, teammates, or community users. Each user signs in with their own Google account and picks/creates a Sheet on **their own Google Drive**. | Runs inside Cloudflare's Free Tier (**5,000,000 D1 reads/day**, **100,000 D1 writes/day**, **100,000 Worker requests/day**). Zero-Knowledge encryption means **even the server owner cannot read anyone's passwords**. *(Google OAuth in Testing mode allows up to 100 test emails; publish the OAuth app for unlimited public users.)* | Non-technical friends, teams, or families who want zero infrastructure setup. |
+| **2. Self-Hosted Personal Worker** | Each user deploys their own independent Worker + D1 database onto **their own free Cloudflare account** and uses their own Google Cloud OAuth credentials. | **100% independent** infrastructure, full source control, zero reliance on third-party uptime. Free via Cloudflare Workers + D1 Free Tier. | Developers, privacy enthusiasts, or organizations wanting full infrastructure sovereignty. |
+
+---
+
+## Why Hugo Password Manager? (Trust & Zero-Knowledge Guarantees)
 
 Users can audit every line of code running on this server:
 
 1. **Client-Side Zero-Knowledge Encryption:** Official Bitwarden clients encrypt your vault key, titles, URLs, usernames, passwords, notes, and TOTP secrets **on your device** before anything leaves your browser or phone. Neither the Cloudflare Worker operator nor Google can read your passwords.
 2. **Your Data Lives in Your Own Google Drive:** Each user signs in on the Web Portal (`/`), chooses or creates a folder and Google Sheet in **their own Google Drive**, and can revoke access at any time (`POST /portal/api/disconnect`).
-3. **Minimal OAuth Scope (`drive.file`):** SheetWarden only requests `openid email https://www.googleapis.com/auth/drive.file` — it cannot list, read, or modify unrelated files in your Google Drive.
+3. **Minimal OAuth Scope (`drive.file`):** Hugo Password Manager only requests `openid email https://www.googleapis.com/auth/drive.file` — it cannot list, read, or modify unrelated files in your Google Drive.
 4. **Optional Layer-2 At-Rest Wrapping (`ENCRYPT_SHEET_AT_REST`):** Sheet cells (`BW_Users`, `BW_Ciphers`, `BW_Folders`) can additionally be wrapped with `AES-256-GCM` before hitting Google Sheets.
 5. **No Secrets in Source Control:** All deployment keys (`JWT_SECRET`, `SERVER_ENC_KEY`, `GOOGLE_OAUTH_CLIENT_SECRET`), Cloudflare `account_id`, and D1 `database_id` live strictly in Cloudflare Secrets and gitignored `wrangler.local.toml`.
 
@@ -30,10 +45,10 @@ Users can audit every line of code running on this server:
                              │ Bitwarden REST / Identity API
                              ▼
 ┌──────────────────────────────────────────────────────────┐
-│           SheetWarden (Cloudflare Worker + Hono)         │
+│       Hugo Password Manager (Cloudflare Worker + Hono)   │
 │  - Web Portal (/) for Google OAuth + Folder/Sheet Picker │
 │  - PBKDF2-SHA256 (100k) auth verification + JWT + 2FA    │
-│  - KV/D1 Rate Limiting, TOTP Anti-Replay & Audit Logs    │
+│  - D1/KV Rate Limiting, TOTP Anti-Replay & Audit Logs    │
 ├────────────────────────────┬─────────────────────────────┤
 │  Cloudflare D1 (`BW_DB`)   │  Google Drive & Sheets API  │
 │  - User -> Sheet bindings  │  - Per-user Google Sheet    │
@@ -46,7 +61,7 @@ Users can audit every line of code running on this server:
 
 ## Quick Start (Self-Hosting on Cloudflare Free Tier)
 
-> Runs within Cloudflare Workers & D1 Free Tier (**100,000 D1 writes/day**, **5,000,000 D1 reads/day**, **5 GB**).
+> Technical identifiers `sheetwarden` (Worker name) and `sheetwarden-db` (D1 database name) are kept as defaults to match `apps/bitwarden-worker/wrangler.toml`.
 
 1. **Install dependencies & verify tests:**
    ```bash
@@ -56,14 +71,14 @@ Users can audit every line of code running on this server:
 2. **Create a Google OAuth 2.0 Web Client:**
    - Enable **Google Drive API** and **Google Sheets API** in Google Cloud Console.
    - Add `https://<your-worker>.workers.dev/portal/auth/google/callback` as an Authorized Redirect URI.
-   - Request scopes: `openid`, `email`, `https://www.googleapis.com/auth/drive.file`.
-3. **Create your local gitignored Wrangler config:**
+   - Configure scopes: `openid`, `email`, `https://www.googleapis.com/auth/drive.file`.
+3. **Create your local gitignored Wrangler config & D1 database:**
    ```bash
    cd apps/bitwarden-worker
    cp wrangler.toml wrangler.local.toml
    npx wrangler login
    npx wrangler d1 create sheetwarden-db
-   # Paste the returned database_id (and optionally your account_id) into wrangler.local.toml
+   # Paste the returned database_id (and account_id if prompted) into wrangler.local.toml
    npx wrangler d1 migrations apply sheetwarden-db --remote --config wrangler.local.toml
    ```
 4. **Set Cloudflare Secrets:**
@@ -81,10 +96,19 @@ Users can audit every line of code running on this server:
    npx wrangler deploy --config wrangler.local.toml
    ```
 
-Detailed Vietnamese guides are available in:
-- [docs/SETUP_GOOGLE_SHEETS.md](./docs/SETUP_GOOGLE_SHEETS.md)
-- [docs/CONNECT_BITWARDEN_CLIENTS.md](./docs/CONNECT_BITWARDEN_CLIENTS.md)
-- [docs/SECURITY_SPEC.md](./docs/SECURITY_SPEC.md)
+---
+
+## Documentation (English)
+
+| Guide | Audience | Link |
+| :--- | :--- | :--- |
+| **AI-Assisted Setup Guide** | Non-technical users who want an AI assistant to install & configure everything | [docs/en/AI_SETUP_GUIDE.md](./docs/en/AI_SETUP_GUIDE.md) |
+| **Manual Google OAuth & Cloudflare Deploy** | Developers & self-hosters configuring Google Cloud Console + Wrangler | [docs/en/SETUP_GOOGLE_SHEETS.md](./docs/en/SETUP_GOOGLE_SHEETS.md) |
+| **Connect Official Bitwarden Clients** | End users connecting Google Drive & Chrome / Desktop / Mobile / 2FA | [docs/en/CONNECT_BITWARDEN_CLIENTS.md](./docs/en/CONNECT_BITWARDEN_CLIENTS.md) |
+| **Security Policy & Vulnerability Reporting** | Security auditors & contributors | [SECURITY.md](./SECURITY.md) |
+| **Cryptography & Security Specification** | Security researchers reviewing threat model, KDF, AAD & 2FA | [docs/en/SECURITY_SPEC.md](./docs/en/SECURITY_SPEC.md) |
+
+*(Vietnamese documentation starts at [README.vi.md](./README.vi.md).)*
 
 ---
 
@@ -92,11 +116,11 @@ Detailed Vietnamese guides are available in:
 
 | Package / App | Purpose |
 | :--- | :--- |
-| `apps/bitwarden-worker` | **SheetWarden** — Bitwarden-compatible Cloudflare Worker + D1 + BYO Google Sheets Web Portal |
+| `apps/bitwarden-worker` | **Hugo Password Manager** — Bitwarden-compatible Cloudflare Worker + D1 + BYO Google Sheets Web Portal |
 | `packages/crypto-core` | Shared pure-TS Web Crypto / `@noble/hashes` primitives (RFC 6238 TOTP, AES-256-GCM, Argon2id, HKDF) |
 | `packages/shared-types` | Shared Zod schemas & TypeScript contracts |
-| `packages/vault-client` | Custom Zero-Knowledge client SDK (from experimental custom client track) |
-| `apps/worker` | Standalone custom-protocol Cloudflare Worker API (experimental track) |
+| `packages/vault-client` | Custom Zero-Knowledge client SDK (experimental custom client track) |
+| `apps/worker` | Standalone custom-protocol Cloudflare Worker API (experimental custom client track) |
 
 ---
 

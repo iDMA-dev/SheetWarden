@@ -45,9 +45,9 @@ async function computeBitwardenAuthHash(password, email, kdfParams) {
 async function main() {
   const rl = readline.createInterface({ input, output });
   try {
-    console.log('\n=== Hugo Pass (Bitwarden Server) — Bật 2FA TOTP ===\n');
+    console.log('\n=== Hugo Password Manager — 2FA TOTP Setup ===\n');
     const serverUrl = (
-      await rl.question('1. URL Cloudflare Worker (vd: https://hugo-pass-bitwarden.xxx.workers.dev): ')
+      await rl.question('1. URL Cloudflare Worker (e.g., https://sheetwarden.<your-subdomain>.workers.dev): ')
     )
       .trim()
       .replace(/\/+$/, '');
@@ -98,7 +98,7 @@ async function main() {
     }
 
     const otpUri = buildOtpAuthUri({
-      issuer: 'HugoPass Bitwarden',
+      issuer: 'Hugo Password Manager',
       accountName: email,
       secret: authData.key,
     });

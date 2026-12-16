@@ -1,12 +1,14 @@
+🌐 **English** | [Tiếng Việt](./SECURITY.vi.md)
+
 # Security Policy & Architecture
 
 ## Zero-Knowledge Guarantee
 
-SheetWarden is designed so that **neither the server operator nor Google can read user passwords**:
+**Hugo Password Manager** is designed so that **neither the server operator nor Google can read user passwords**:
 
-1. **Client-Side Encryption:** Official Bitwarden clients derive the user's symmetric encryption key from their Master Password locally using PBKDF2-SHA256 or Argon2id and encrypt all vault items (`name`, `username`, `password`, `notes`, `uris`, `totp`, `fields`) before sending payloads to the Worker.
-2. **Server Password Hashing:** The client-derived authentication hash is never stored verbatim; SheetWarden stretches it server-side with `PBKDF2-SHA256` (100,000 iterations) and a per-user random salt using constant-time verification.
-3. **Minimal Google Scope (`drive.file`):** SheetWarden only accesses spreadsheets created by the portal or explicitly selected by the user. OAuth refresh tokens are encrypted at rest with `AES-256-GCM` (`SERVER_ENC_KEY`) and bound via AAD (`hugo-bw:oauth-rt:v1:<email>`).
+1. **Client-Side Encryption:** Official Bitwarden clients derive the user's symmetric encryption key from their Master Password locally using `PBKDF2-SHA256` or `Argon2id` and encrypt all vault items (`name`, `username`, `password`, `notes`, `uris`, `totp`, `fields`) before sending payloads to the Worker.
+2. **Server Password Hashing:** The client-derived authentication hash is never stored verbatim; Hugo Password Manager stretches it server-side with `PBKDF2-SHA256` (100,000 iterations) and a per-user random salt using constant-time verification.
+3. **Minimal Google Scope (`drive.file`):** Hugo Password Manager only accesses spreadsheets created by the portal or explicitly selected by the user. OAuth refresh tokens are encrypted at rest with `AES-256-GCM` (`SERVER_ENC_KEY`) and bound via AAD (`hugo-bw:oauth-rt:v1:<email>`).
 4. **2FA & Anti-Replay:**
    - Account TOTP secrets are encrypted at rest (`AES-256-GCM` with AAD `hugo-bw:totp:v1:<userId>`).
    - Used TOTP time-step counters are recorded in D1 (`bw:totp:used:<userId>:<counter>`) to prevent replay attacks within the same 30s window.
@@ -16,9 +18,11 @@ SheetWarden is designed so that **neither the server operator nor Google can rea
 ## Secret Hygiene Rules for Contributors
 
 - **Never commit** `.dev.vars`, `wrangler.local.toml`, `*.pem`, or Google Service Account JSON files.
-- Always configure production secrets via `wrangler secret put`.
+- Always configure production secrets via `wrangler secret put` (or Cloudflare Dashboard encrypted secrets).
 - Keep real Cloudflare `account_id` and D1 `database_id` values strictly inside gitignored `wrangler.local.toml`.
 
 ## Reporting a Vulnerability
 
 If you discover a security issue, please report it privately to the maintainers via GitHub Security Advisories on `iDMA-dev/SheetWarden` instead of opening a public issue.
+
+For deep cryptographic details, see [docs/en/SECURITY_SPEC.md](./docs/en/SECURITY_SPEC.md).
