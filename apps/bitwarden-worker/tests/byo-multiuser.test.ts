@@ -1533,6 +1533,29 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
       captchaBypassToken: null,
     });
 
+    // 2b. Prelogin & prelogin/password return kdfSettings + salt: null for Bitwarden 2026 clients
+    for (const preloginPath of ['/identity/accounts/prelogin/password', '/identity/accounts/prelogin']) {
+      const preRes = await req(preloginPath, aliceWinIpv6, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'alice@gmail.com' }),
+      });
+      expect(preRes.status).toBe(200);
+      expect(await preRes.json()).toEqual({
+        kdf: 0,
+        kdfIterations: 600000,
+        kdfMemory: null,
+        kdfParallelism: null,
+        kdfSettings: {
+          kdfType: 0,
+          iterations: 600000,
+          memory: null,
+          parallelism: null,
+        },
+        salt: null,
+      });
+    }
+
     // 3. Password login returns UserDecryptionOptions + AccountKeys
     const loginRes = await req('/identity/connect/token', aliceWinIpv6, {
       method: 'POST',
@@ -1610,7 +1633,24 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
       'alice_verifying_key_b64',
     );
 
-    // 5. /api/sync carries profile.name from Step 1 JWT, accountKeys, and userDecryption
+    // 5. Create cipher with per-cipher `key`, then /api/sync preserves cipher.key, profile.name, accountKeys, and userDecryption
+    const createCipherRes = await req('/api/ciphers', aliceWinIpv6, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${loginJson.access_token}`,
+      },
+      body: JSON.stringify({
+        type: 1,
+        name: '2.cipher_name_enc',
+        key: '2.cipher_key_enc',
+        login: { username: '2.user_enc', password: '2.pass_enc' },
+      }),
+    });
+    expect(createCipherRes.status).toBe(200);
+    const createdCipher = (await createCipherRes.json()) as { key: string | null };
+    expect(createdCipher.key).toBe('2.cipher_key_enc');
+
     const syncRes = await req('/api/sync', aliceWinIpv6, {
       headers: { Authorization: `Bearer ${loginJson.access_token}` },
     });
@@ -1621,8 +1661,10 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
         masterPasswordHint: string | null;
         accountKeys: { publicKeyEncryptionKeyPair: { publicKey: string } };
       };
+      ciphers: Array<{ key: string | null }>;
       userDecryption: { masterPasswordUnlock: { masterKeyWrappedUserKey: string } };
     };
+    expect(syncJson.ciphers[0]?.key).toBe('2.cipher_key_enc');
     expect(syncJson.profile.name).toBe('Hugo');
     expect(syncJson.profile.masterPasswordHint).toBe('KB@7**1');
     expect(syncJson.profile.accountKeys.publicKeyEncryptionKeyPair.publicKey).toBe(

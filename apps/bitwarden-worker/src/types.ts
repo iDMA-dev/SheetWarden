@@ -124,16 +124,18 @@ export interface BwFolderRecord {
 export interface BwCipherRecord {
   id: string;
   userId: string;
-  type: number; // 1 = Login, 2 = SecureNote, 3 = Card, 4 = Identity
+  type: number; // 1 = Login, 2 = SecureNote, 3 = Card, 4 = Identity, 5 = SSH Key
   folderId: string | null;
   organizationId: null;
   name: string | null;
   notes: string | null;
+  key?: string | null;
   fields: unknown[] | null;
   login: Record<string, unknown> | null;
   secureNote: Record<string, unknown> | null;
   card: Record<string, unknown> | null;
   identity: Record<string, unknown> | null;
+  sshKey?: Record<string, unknown> | null;
   favorite: boolean;
   reprompt: number;
   passwordHistory: unknown[] | null;

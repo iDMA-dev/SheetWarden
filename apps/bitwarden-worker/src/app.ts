@@ -171,6 +171,10 @@ function buildCipherFromPayload(
     organizationId: null,
     name: (data.name as string | null | undefined) ?? existing?.name ?? null,
     notes: (data.notes as string | null | undefined) ?? existing?.notes ?? null,
+    key:
+      data.key !== undefined
+        ? (data.key as string | null)
+        : (existing?.key ?? null),
     fields: (data.fields as unknown[] | null | undefined) ?? existing?.fields ?? null,
     login:
       typeNum === 1
@@ -194,6 +198,12 @@ function buildCipherFromPayload(
       typeNum === 4
         ? ((data.identity as Record<string, unknown> | null | undefined) ??
           existing?.identity ??
+          null)
+        : null,
+    sshKey:
+      typeNum === 5
+        ? ((data.sshKey as Record<string, unknown> | null | undefined) ??
+          existing?.sshKey ??
           null)
         : null,
     favorite: Boolean(data.favorite ?? existing?.favorite ?? false),
@@ -249,7 +259,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
       c.header('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,PATCH,OPTIONS');
       c.header(
         'Access-Control-Allow-Headers',
-        'Authorization,Content-Type,Accept,Device-Type,Bitwarden-Client-Name,Bitwarden-Client-Version,Auth-Email,Pragma,Cache-Control',
+        'Authorization,Content-Type,Accept,Device-Type,Device-Identifier,Bitwarden-Client-Name,Bitwarden-Client-Version,Auth-Email,X-Request-Email,Pragma,Cache-Control',
       );
       c.header('Access-Control-Allow-Credentials', 'true');
       c.header('Access-Control-Max-Age', '86400');
@@ -465,6 +475,25 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
   });
 
   // Prelogin
+  const makePrelogin = (
+    kdf: number,
+    kdfIterations: number,
+    kdfMemory: number | null,
+    kdfParallelism: number | null,
+  ) => ({
+    kdf,
+    kdfIterations,
+    kdfMemory,
+    kdfParallelism,
+    kdfSettings: {
+      kdfType: kdf,
+      iterations: kdfIterations,
+      memory: kdfMemory,
+      parallelism: kdfParallelism,
+    },
+    salt: null,
+  });
+
   async function handlePrelogin(c: Context<{
     Bindings: BitwardenWorkerEnv;
     Variables: { kv: KVStore; auth: AuthVars };
@@ -480,22 +509,19 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
       const { storage } = await resolveStorage(c, { email });
       const user = await storage.getUserByEmail(email);
       if (user) {
-        return c.json({
-          kdf: user.kdf,
-          kdfIterations: user.kdfIterations,
-          kdfMemory: user.kdfMemory,
-          kdfParallelism: user.kdfParallelism,
-        });
+        return c.json(
+          makePrelogin(
+            user.kdf,
+            user.kdfIterations,
+            user.kdfMemory,
+            user.kdfParallelism,
+          ),
+        );
       }
     } catch {
       // Unconnected users receive default prelogin params without leaking existence
     }
-    return c.json({
-      kdf: 0,
-      kdfIterations: 600000,
-      kdfMemory: null,
-      kdfParallelism: null,
-    });
+    return c.json(makePrelogin(0, 600000, null, null));
   }
 
   app.post('/identity/accounts/prelogin', handlePrelogin);

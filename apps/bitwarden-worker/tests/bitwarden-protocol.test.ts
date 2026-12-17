@@ -132,6 +132,13 @@ describe('Bitwarden-Compatible Cloudflare Worker Protocol', () => {
       kdfIterations: 3,
       kdfMemory: 64,
       kdfParallelism: 4,
+      kdfSettings: {
+        kdfType: 1,
+        iterations: 3,
+        memory: 64,
+        parallelism: 4,
+      },
+      salt: null,
     });
 
     // 5. Rate-limiting on wrong password
@@ -561,6 +568,13 @@ describe('Bitwarden-Compatible Cloudflare Worker Protocol', () => {
         kdfIterations: 600000,
         kdfMemory: null,
         kdfParallelism: null,
+        kdfSettings: {
+          kdfType: 0,
+          iterations: 600000,
+          memory: null,
+          parallelism: null,
+        },
+        salt: null,
       });
     }
 
@@ -613,6 +627,13 @@ describe('Bitwarden-Compatible Cloudflare Worker Protocol', () => {
       kdfIterations: 3,
       kdfMemory: 64,
       kdfParallelism: 4,
+      kdfSettings: {
+        kdfType: 1,
+        iterations: 3,
+        memory: 64,
+        parallelism: 4,
+      },
+      salt: null,
     });
   });
 });
