@@ -458,12 +458,12 @@ export function renderPortalHtml(): string {
         </div>
 
         <div id="regCodePendingBlock" class="hidden" style="margin-top: 14px;">
-          <label data-i18n-html="regCodeLabelHtml">One-Time Registration Code — required when clicking Create account in Bitwarden (paste into the <strong>Name</strong> field — auto-cleared after signup — so you can keep <strong>Master password hint</strong> for your personal hint)</label>
+          <label data-i18n-html="regCodeLabelHtml">Registration Window (5 min) — <strong>Same device / Wi-Fi:</strong> click <strong>Create account</strong> in Bitwarden normally (no code needed; enter your real Name &amp; Hint). <strong>Different network / device:</strong> paste the fallback code below into <strong>Name</strong> or <strong>Master password hint</strong>.</label>
           <div class="code-box">
             <span id="regCodeText" style="font-size:16px;font-weight:700;letter-spacing:1.5px;color:#93c5fd;">—</span>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
               <button id="copyRegCodeBtn" type="button" class="btn btn-secondary" style="padding:6px 12px;font-size:12px;" data-i18n="copyBtn">Copy</button>
-              <button id="regenRegCodeBtn" type="button" class="btn btn-secondary" style="padding:6px 12px;font-size:12px;" data-i18n="regenRegCodeBtn">Generate New Code</button>
+              <button id="regenRegCodeBtn" type="button" class="btn btn-secondary" style="padding:6px 12px;font-size:12px;" data-i18n="regenRegCodeBtn">Open Registration (5 min)</button>
             </div>
           </div>
           <p id="regCodeMeta" style="color: var(--muted); font-size: 12px; margin: 6px 0 0;"></p>
@@ -580,19 +580,19 @@ export function renderPortalHtml(): string {
         toastCopyUrl: 'Đã copy Server URL!',
         toastCopyBackupUrl: 'Đã copy Backup Server URL!',
         toastCopyEmail: 'Đã copy Email!',
-        regCodeLabelHtml: 'Mã xác nhận đăng ký 1 lần — bắt buộc khi bấm Create account trên Bitwarden (dán vào ô <strong>Name</strong> — tự xóa sau khi tạo xong — để ô <strong>Master password hint</strong> dành cho gợi ý dễ nhớ của riêng bạn)',
-        regenRegCodeBtn: 'Tạo mã mới',
+        regCodeLabelHtml: 'Cổng đăng ký (5 phút) — <strong>Cùng máy / cùng Wi-Fi:</strong> cứ bấm <strong>Create account</strong> trên Bitwarden bình thường (không cần dán mã, tự do điền Tên &amp; Gợi ý mật khẩu). <strong>Khác mạng / thiết bị khác:</strong> dán mã dự phòng bên dưới vào ô <strong>Name</strong> hoặc <strong>Master password hint</strong>.',
+        regenRegCodeBtn: 'Mở cổng đăng ký (5 phút)',
         regCodeDoneText: '✓ Tài khoản Bitwarden đã tạo — đã khóa đăng ký mới cho email này.',
         portalHintLabel: 'Gợi ý Master Password (chỉ xem được sau khi đăng nhập Google — không gửi email hay lộ công khai)',
         portalHintHidden: 'Đang ẩn',
         portalHintEmpty: 'Tài khoản này chưa lưu gợi ý Master Password.',
         showHintBtn: 'Xem gợi ý đã lưu',
         hideHintBtn: 'Ẩn gợi ý',
-        regCodeExpiredText: 'Mã đã hết hạn hoặc chưa tạo. Bấm "Tạo mã mới" để lấy mã mới.',
-        regCodeValidUntilPrefix: 'Có hiệu lực 15 phút (hết hạn lúc ',
+        regCodeExpiredText: 'Cổng đăng ký đang khóa. Bấm "Mở cổng đăng ký (5 phút)" trước khi bấm Create account trên Bitwarden.',
+        regCodeValidUntilPrefix: 'Đang mở 5 phút — tự xác thực cùng mạng (tự đóng lúc ',
         toastCopyRegCode: 'Đã copy Mã xác nhận đăng ký!',
-        toastRegenRegCodeOk: 'Đã tạo Mã xác nhận đăng ký mới!',
-        regCodeEmpty: 'Chưa có mã',
+        toastRegenRegCodeOk: 'Đã mở cổng đăng ký trong 5 phút!',
+        regCodeEmpty: 'Đang khóa',
         downloadCardHeading: '📦 Tải ứng dụng Bitwarden mã nguồn mở chính chủ',
         downloadCardIntro: 'Hugo Password Manager tương thích trực tiếp với ứng dụng Bitwarden chính chủ (Chrome/Edge/Firefox, Windows/macOS/Linux, iOS/Android). Chọn Self-hosted và dán Server URL ở trên.',
         dlAllBtn: 'Trang tải chính thức ↗',
@@ -674,19 +674,19 @@ export function renderPortalHtml(): string {
         toastCopyUrl: 'Copied Server URL!',
         toastCopyBackupUrl: 'Copied Backup Server URL!',
         toastCopyEmail: 'Copied Email!',
-        regCodeLabelHtml: 'One-Time Registration Code — required when clicking Create account in Bitwarden (paste into the <strong>Name</strong> field — auto-cleared after signup — so you can keep <strong>Master password hint</strong> for your personal hint)',
-        regenRegCodeBtn: 'Generate New Code',
+        regCodeLabelHtml: 'Registration Window (5 min) — <strong>Same device / Wi-Fi:</strong> click <strong>Create account</strong> in Bitwarden normally (no code needed; enter your real Name &amp; Hint). <strong>Different network / device:</strong> paste the fallback code below into <strong>Name</strong> or <strong>Master password hint</strong>.',
+        regenRegCodeBtn: 'Open Registration (5 min)',
         regCodeDoneText: '✓ Bitwarden account registered — new signups for this email are permanently locked.',
         portalHintLabel: 'Master Password Hint (protected by your Google login — never emailed or public)',
         portalHintHidden: 'Hidden',
         portalHintEmpty: 'No Master Password Hint was saved for this account.',
         showHintBtn: 'Show Saved Hint',
         hideHintBtn: 'Hide Hint',
-        regCodeExpiredText: 'Code expired or missing. Click "Generate New Code" to issue a new one.',
-        regCodeValidUntilPrefix: 'Valid for 15 minutes (expires at ',
+        regCodeExpiredText: 'Registration is currently locked. Click "Open Registration (5 min)" before clicking Create account in Bitwarden.',
+        regCodeValidUntilPrefix: 'Open for 5 minutes — same-network auto-verified (closes at ',
         toastCopyRegCode: 'Copied Registration Code!',
-        toastRegenRegCodeOk: 'Issued a new Registration Code!',
-        regCodeEmpty: 'Expired',
+        toastRegenRegCodeOk: 'Registration window opened for 5 minutes!',
+        regCodeEmpty: 'Locked',
         downloadCardHeading: '📦 Download Official Open-Source Bitwarden Clients',
         downloadCardIntro: 'Hugo Password Manager works directly with official open-source Bitwarden apps (Chrome/Edge/Firefox, Windows/macOS/Linux, iOS/Android). Choose Self-hosted and enter your Server URL above.',
         dlAllBtn: 'All Official Downloads ↗',

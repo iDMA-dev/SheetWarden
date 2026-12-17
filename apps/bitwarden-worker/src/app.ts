@@ -9,6 +9,7 @@ import {
   deleteRegistrationCode,
   formatPortalUpstreamError,
   getActiveRegistrationCode,
+  getClientIpHash,
   getUserStorageBinding,
   isEmailAllowedForPortal,
   normalizeRegistrationCode,
@@ -113,11 +114,7 @@ function oauthRefreshAad(email: string): string {
 }
 
 async function getIpHash(c: Context): Promise<string> {
-  const ip =
-    c.req.header('CF-Connecting-IP') ??
-    c.req.header('X-Forwarded-For')?.split(',')[0]?.trim() ??
-    'unknown';
-  return (await sha256Hex(ip)).slice(0, 16);
+  return (await getClientIpHash(c)) ?? (await sha256Hex('unknown')).slice(0, 16);
 }
 
 function getOrigin(c: Context): string {
@@ -539,7 +536,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
       if (!activeCode) {
         return c.json(
           bwError(
-            `Portal registration code required or expired. Open ${getOrigin(c)}/ to generate a 15-minute registration code first.`,
+            `Registration is currently locked or expired. Open ${getOrigin(c)}/ and click "Open Registration (5 min)" first.`,
           ),
           400,
         );
@@ -628,12 +625,18 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
       if (!activeCode) {
         return c.json(
           bwError(
-            `Portal registration code required or expired. Open ${getOrigin(c)}/ to generate a new 15-minute registration code.`,
+            `Registration is currently locked or expired. Open ${getOrigin(c)}/ and click "Open Registration (5 min)" first.`,
           ),
           400,
         );
       }
 
+      const reqIpHash = await getClientIpHash(c);
+      const matchedSameIp = Boolean(
+        activeCode.ipHash &&
+          reqIpHash &&
+          constantTimeEqualStrings(activeCode.ipHash, reqIpHash),
+      );
       const hintNorm = hint ? normalizeRegistrationCode(hint) : '';
       const nameNorm = name ? normalizeRegistrationCode(name) : '';
       const hintHash = hintNorm ? await sha256Hex(hintNorm) : '';
@@ -647,7 +650,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
           constantTimeEqualStrings(nameHash, activeCode.codeHash),
       );
 
-      if (!matchedHint && !matchedName) {
+      if (!matchedSameIp && !matchedHint && !matchedName) {
         await recordRateLimitFailure(kv, regRateKey, RATE_LIMIT_WINDOW_SEC);
         await storage.appendAuditLog({
           timestamp: new Date().toISOString(),
@@ -659,7 +662,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
         });
         return c.json(
           bwError(
-            `Invalid Portal registration code. Copy the 8-character code shown on ${getOrigin(c)}/ and paste it into the "Name" field (recommended, so "Master password hint" stays free for your personal hint) or the "Master password hint" field.`,
+            `Registration from a different network requires the 8-character Portal code. Open ${getOrigin(c)}/ on the same network (no code needed), or paste the 8-character code into the "Name" or "Master password hint" field.`,
           ),
           400,
         );

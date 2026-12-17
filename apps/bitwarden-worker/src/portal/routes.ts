@@ -31,8 +31,20 @@ import { renderPortalHtml } from './ui.js';
 const PORTAL_COOKIE_NAME = 'hugo_portal_sid';
 const PORTAL_SESSION_TTL_SEC = 3600;
 const OAUTH_STATE_TTL_SEC = 600;
-const REG_CODE_TTL_SEC = 15 * 60;
+const REG_CODE_TTL_SEC = 5 * 60;
 const REG_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+/**
+ * Computes a short privacy-preserving hash of the client IP address for same-network verification.
+ */
+export async function getClientIpHash(c: Context): Promise<string | null> {
+  const ip =
+    c.req.header('CF-Connecting-IP')?.trim() ||
+    c.req.header('X-Forwarded-For')?.split(',')[0]?.trim() ||
+    '';
+  if (!ip) return null;
+  return (await sha256Hex(ip)).slice(0, 16);
+}
 
 export function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
   const out: Record<string, string> = {};
@@ -112,12 +124,13 @@ function generateRegistrationCode(): string {
 }
 
 /**
- * Generates and stores an encrypted 15-minute single-use registration code for an email.
+ * Generates and stores an encrypted 5-minute single-use registration code + issuer IP hash for an email.
  */
 export async function issueRegistrationCode(
   kv: KVStore,
   serverEncKey: string,
   email: string,
+  ipHash?: string | null,
 ): Promise<{ code: string; expiresAt: number }> {
   const normalizedEmail = email.trim().toLowerCase();
   const code = generateRegistrationCode();
@@ -132,6 +145,7 @@ export async function issueRegistrationCode(
   const record: RegistrationCodeRecord = {
     codeHash,
     encryptedCode,
+    ipHash: ipHash ?? null,
     createdAt: now,
     expiresAt,
   };
@@ -148,7 +162,12 @@ export async function getActiveRegistrationCode(
   kv: KVStore,
   serverEncKey: string,
   email: string,
-): Promise<{ code: string; codeHash: string; expiresAt: number } | null> {
+): Promise<{
+  code: string;
+  codeHash: string;
+  ipHash: string | null;
+  expiresAt: number;
+} | null> {
   const normalizedEmail = email.trim().toLowerCase();
   const raw = await kv.get(registrationCodeKey(normalizedEmail));
   if (!raw) return null;
@@ -162,7 +181,12 @@ export async function getActiveRegistrationCode(
     rec.encryptedCode,
     registrationCodeAad(normalizedEmail),
   );
-  return { code, codeHash: rec.codeHash, expiresAt: rec.expiresAt };
+  return {
+    code,
+    codeHash: rec.codeHash,
+    ipHash: rec.ipHash ?? null,
+    expiresAt: rec.expiresAt,
+  };
 }
 
 /**
@@ -782,7 +806,12 @@ export function registerPortalRoutes<
       ? { registered: true, code: null, expiresAt: null }
       : {
           registered: false,
-          ...(await issueRegistrationCode(kv, c.env.SERVER_ENC_KEY, auth.session.email)),
+          ...(await issueRegistrationCode(
+            kv,
+            c.env.SERVER_ENC_KEY,
+            auth.session.email,
+            await getClientIpHash(c),
+          )),
         };
 
     return c.json({
@@ -877,7 +906,12 @@ export function registerPortalRoutes<
       ? { registered: true, code: null, expiresAt: null }
       : {
           registered: false,
-          ...(await issueRegistrationCode(kv, c.env.SERVER_ENC_KEY, auth.session.email)),
+          ...(await issueRegistrationCode(
+            kv,
+            c.env.SERVER_ENC_KEY,
+            auth.session.email,
+            await getClientIpHash(c),
+          )),
         };
 
     return c.json({
@@ -907,7 +941,12 @@ export function registerPortalRoutes<
         409,
       );
     }
-    const reg = await issueRegistrationCode(kv, c.env.SERVER_ENC_KEY, auth.session.email);
+    const reg = await issueRegistrationCode(
+      kv,
+      c.env.SERVER_ENC_KEY,
+      auth.session.email,
+      await getClientIpHash(c),
+    );
     return c.json({
       ok: true,
       registration: {

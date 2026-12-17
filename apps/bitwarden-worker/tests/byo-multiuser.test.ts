@@ -435,10 +435,13 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     expect(aliceVerifyRes.status).toBe(200);
     const aliceVerifyToken = (await aliceVerifyRes.json()) as string;
 
-    // Reject missing code
+    // Reject missing code from a different network/IP
     const aliceNoCode = await req('/identity/accounts/register/finish', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '198.51.100.77',
+      },
       body: JSON.stringify({
         email: 'alice@gmail.com',
         masterPasswordHash: aliceHash,
@@ -450,10 +453,13 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     });
     expect(aliceNoCode.status).toBe(400);
 
-    // Reject wrong code
+    // Reject wrong code from a different network/IP
     const aliceWrongCode = await req('/identity/accounts/register/finish', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '198.51.100.77',
+      },
       body: JSON.stringify({
         email: 'alice@gmail.com',
         masterPasswordHash: aliceHash,
@@ -481,7 +487,10 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     if (aliceNewCode !== aliceBind.registration.code) {
       const aliceOldCodeRes = await req('/identity/accounts/register/finish', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '198.51.100.77',
+        },
         body: JSON.stringify({
           email: 'alice@gmail.com',
           masterPasswordHash: aliceHash,
@@ -1164,10 +1173,13 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     expect(preHintRes.status).toBe(200);
     expect(await preHintRes.json()).toEqual({ registered: false, hint: null });
 
-    // 2. Register Alice with Portal code in `name` and personal hint in `masterPasswordHint`
+    // 2. Register Alice from a different network/IP with Portal code in `name` and personal hint in `masterPasswordHint`
     const sendVerify = await req('/identity/accounts/register/send-verification-email', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '198.51.100.88',
+      },
       body: JSON.stringify({ email: 'alice@gmail.com' }),
     });
     const emailVerificationToken = (await sendVerify.json()) as string;
@@ -1175,7 +1187,10 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
 
     const finishRes = await req('/identity/accounts/register/finish', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '198.51.100.88',
+      },
       body: JSON.stringify({
         email: 'alice@gmail.com',
         name: registration.code,
@@ -1246,6 +1261,163 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
       const bodyText = await publicHintRes.text();
       expect(bodyText).not.toContain('My memorable hint 42');
       expect(bodyText).toContain('Sign in with Google');
+    }
+  });
+
+  it('allows frictionless same-IP registration within 5-minute window without code, while blocking different-IP attackers and expired windows', async () => {
+    const driveState: MockDriveState = {
+      folders: new Map(),
+      sheets: new Map(),
+      revokedTokens: [],
+    };
+    const kv = new MemoryKVStore();
+    const env: BitwardenWorkerEnv = {
+      BW_KV: kv,
+      JWT_SECRET: 'same-ip-jwt-secret-at-least-32-chars!!',
+      SERVER_ENC_KEY: bytesToBase64(randomBytes(32)),
+      STORAGE_MODE: 'byo-google-sheets',
+      ENCRYPT_SHEET_AT_REST: 'true',
+      GOOGLE_OAUTH_CLIENT_ID: 'mock-client-id',
+      GOOGLE_OAUTH_CLIENT_SECRET: 'mock-client-secret',
+    };
+    const app = createBitwardenApp({
+      kvFactory: () => kv,
+      googleFetchImpl: createMockGoogleFetch(driveState),
+    });
+    const req = (path: string, ip: string, init: RequestInit = {}) => {
+      const headers = new Headers(init.headers);
+      headers.set('CF-Connecting-IP', ip);
+      return app.request(`https://pass.idma.dev${path}`, { ...init, headers }, env);
+    };
+
+    async function portalLogin(who: string, ip: string): Promise<string> {
+      const start = await req('/portal/auth/google', ip);
+      const state = new URL(start.headers.get('Location')!).searchParams.get('state')!;
+      const cb = await req(
+        `/portal/auth/google/callback?code=${encodeURIComponent(who)}&state=${encodeURIComponent(state)}`,
+        ip,
+      );
+      return extractCookieValue(cb.headers.get('Set-Cookie'), 'hugo_portal_sid');
+    }
+
+    // 1. Alice connects her Sheet from IP 203.0.113.55
+    const aliceIp = '203.0.113.55';
+    const aliceCookie = await portalLogin('alice', aliceIp);
+    const aliceCreate = await req('/portal/api/drive/create-vault', aliceIp, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ folderName: 'Alice_Vault', sheetName: 'Alice_Sheet' }),
+    });
+    expect(aliceCreate.status).toBe(200);
+
+    // 2. Remote attacker from IP 198.51.100.99 without code is rejected (400)
+    const attackerVerify = await req('/identity/accounts/register/send-verification-email', '198.51.100.99', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'alice@gmail.com' }),
+    });
+    expect(attackerVerify.status).toBe(200);
+    const attackerToken = (await attackerVerify.json()) as string;
+
+    const attackerFinish = await req('/identity/accounts/register/finish', '198.51.100.99', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'alice@gmail.com',
+        name: 'Attacker',
+        masterPasswordHash: bytesToBase64(randomBytes(32)),
+        masterPasswordHint: 'fake hint',
+        userSymmetricKey: '2.attacker_key',
+        emailVerificationToken: attackerToken,
+        kdf: 0,
+        kdfIterations: 600000,
+      }),
+    });
+    expect(attackerFinish.status).toBe(400);
+    expect(await attackerFinish.text()).toContain('different network');
+
+    // 3. Alice registers from the SAME IP 203.0.113.55 with her real Name & Hint (no code needed!)
+    const aliceVerify = await req('/identity/accounts/register/send-verification-email', aliceIp, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'alice@gmail.com' }),
+    });
+    expect(aliceVerify.status).toBe(200);
+    const aliceToken = (await aliceVerify.json()) as string;
+    const aliceHash = bytesToBase64(randomBytes(32));
+
+    const aliceFinish = await req('/identity/accounts/register/finish', aliceIp, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'alice@gmail.com',
+        name: 'Hugo',
+        masterPasswordHash: aliceHash,
+        masterPasswordHint: 'My dog name',
+        userSymmetricKey: '2.alice_sameip_key',
+        emailVerificationToken: aliceToken,
+        kdf: 0,
+        kdfIterations: 600000,
+      }),
+    });
+    expect(aliceFinish.status).toBe(200);
+
+    // Registration window is deleted immediately after signup
+    expect(await kv.get('bw:regcode:alice@gmail.com')).toBeNull();
+
+    // Real Name & personal Hint are preserved, and GET /portal/api/hint returns 'My dog name'
+    const loginRes = await req('/identity/connect/token', aliceIp, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'password',
+        username: 'alice@gmail.com',
+        password: aliceHash,
+        deviceIdentifier: 'dev-same-ip',
+        deviceName: 'Desktop',
+      }).toString(),
+    });
+    expect(loginRes.status).toBe(200);
+    const { access_token } = (await loginRes.json()) as { access_token: string };
+
+    const profile = (await (
+      await req('/api/accounts/profile', aliceIp, {
+        headers: { Authorization: `Bearer ${access_token}` },
+      })
+    ).json()) as { name: string | null; masterPasswordHint: string | null };
+    expect(profile.name).toBe('Hugo');
+    expect(profile.masterPasswordHint).toBe('My dog name');
+
+    const hintRes = await req('/portal/api/hint', aliceIp, {
+      headers: { Cookie: aliceCookie },
+    });
+    expect(hintRes.status).toBe(200);
+    expect(await hintRes.json()).toEqual({ registered: true, hint: 'My dog name' });
+
+    // 4. Bob connects his Sheet from IP 203.0.113.66, then 5 min + 1 sec elapses -> expired window rejects even same IP
+    const bobIp = '203.0.113.66';
+    const baseTime = Date.now();
+    const realNow = Date.now;
+    Date.now = () => baseTime;
+    try {
+      const bobCookie = await portalLogin('bob', bobIp);
+      const bobCreate = await req('/portal/api/drive/create-vault', bobIp, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: bobCookie },
+        body: JSON.stringify({ folderName: 'Bob_Vault', sheetName: 'Bob_Sheet' }),
+      });
+      expect(bobCreate.status).toBe(200);
+
+      Date.now = () => baseTime + 5 * 60 * 1000 + 1000;
+      const expiredVerify = await req('/identity/accounts/register/send-verification-email', bobIp, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'bob@gmail.com' }),
+      });
+      expect(expiredVerify.status).toBe(400);
+      expect(await expiredVerify.text()).toContain('locked or expired');
+    } finally {
+      Date.now = realNow;
     }
   });
 });

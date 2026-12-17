@@ -74,6 +74,7 @@ export interface OAuthStateRecord {
 export interface RegistrationCodeRecord {
   codeHash: string;
   encryptedCode: string;
+  ipHash?: string | null;
   createdAt: number;
   expiresAt: number;
 }
