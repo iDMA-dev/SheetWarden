@@ -132,7 +132,7 @@ export async function verifyAccessJwt(
 export async function signRegisterVerifyJwt(
   email: string,
   secret: string,
-  ttlSeconds = 900,
+  ttlSeconds = 1800,
   nowSec = Math.floor(Date.now() / 1000),
 ): Promise<string> {
   const claims: RegisterVerifyClaims = {

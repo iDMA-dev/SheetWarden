@@ -490,6 +490,10 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
 
   app.post('/identity/accounts/prelogin', handlePrelogin);
   app.post('/api/accounts/prelogin', handlePrelogin);
+  app.post('/identity/accounts/prelogin/password', handlePrelogin);
+  app.post('/api/accounts/prelogin/password', handlePrelogin);
+  app.get('/api/devices/knowndevice', (c) => c.json(true));
+  app.get('/devices/knowndevice', (c) => c.json(true));
 
   // Registration (Multi-User BYO Google Sheet)
   app.post('/identity/accounts/register/send-verification-email', async (c) => {
@@ -565,7 +569,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
     const key = String(body.userSymmetricKey ?? body.key ?? '');
     let name = body.name ? String(body.name) : null;
     let hint = body.masterPasswordHint ? String(body.masterPasswordHint) : null;
-    const keys = body.keys as
+    const keys = (body.userAsymmetricKeys ?? body.keys) as
       | { publicKey?: string; encryptedPrivateKey?: string }
       | undefined;
 

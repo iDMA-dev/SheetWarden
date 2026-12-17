@@ -530,4 +530,89 @@ describe('Bitwarden-Compatible Cloudflare Worker Protocol', () => {
       3, 1,
     ]);
   });
+
+  it('supports Bitwarden Desktop knowndevice, prelogin/password, and userAsymmetricKeys on register/finish', async () => {
+    const { req, storage } = createHarness({
+      ALLOWED_EMAIL: 'modern@example.com',
+    });
+
+    // 1. knowndevice endpoints return 200 true
+    const knownApiRes = await req('/api/devices/knowndevice');
+    expect(knownApiRes.status).toBe(200);
+    expect(await knownApiRes.json()).toBe(true);
+
+    const knownDirectRes = await req('/devices/knowndevice');
+    expect(knownDirectRes.status).toBe(200);
+    expect(await knownDirectRes.json()).toBe(true);
+
+    // 2. prelogin/password returns default KDF before registration
+    for (const path of [
+      '/identity/accounts/prelogin/password',
+      '/api/accounts/prelogin/password',
+    ]) {
+      const preRes = await req(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'modern@example.com' }),
+      });
+      expect(preRes.status).toBe(200);
+      expect(await preRes.json()).toEqual({
+        kdf: 0,
+        kdfIterations: 600000,
+        kdfMemory: null,
+        kdfParallelism: null,
+      });
+    }
+
+    // 3. register/finish accepts userAsymmetricKeys without legacy keys
+    const sendVerifyRes = await req(
+      '/identity/accounts/register/send-verification-email',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'modern@example.com' }),
+      },
+    );
+    expect(sendVerifyRes.status).toBe(200);
+    const emailVerificationToken = (await sendVerifyRes.json()) as string;
+
+    const finishRes = await req('/identity/accounts/register/finish', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'modern@example.com',
+        name: 'Modern Client',
+        masterPasswordHash: bytesToBase64(randomBytes(32)),
+        userSymmetricKey: '2.mock_iv|mock_ct|mock_mac',
+        emailVerificationToken,
+        kdf: 1,
+        kdfIterations: 3,
+        kdfMemory: 64,
+        kdfParallelism: 4,
+        userAsymmetricKeys: {
+          publicKey: 'pub-modern',
+          encryptedPrivateKey: '2.priv-modern',
+        },
+      }),
+    });
+    expect(finishRes.status).toBe(200);
+
+    const saved = await storage.getUserByEmail('modern@example.com');
+    expect(saved?.publicKey).toBe('pub-modern');
+    expect(saved?.privateKey).toBe('2.priv-modern');
+
+    // 4. prelogin/password returns registered user's custom KDF params
+    const postPreRes = await req('/identity/accounts/prelogin/password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'modern@example.com' }),
+    });
+    expect(postPreRes.status).toBe(200);
+    expect(await postPreRes.json()).toEqual({
+      kdf: 1,
+      kdfIterations: 3,
+      kdfMemory: 64,
+      kdfParallelism: 4,
+    });
+  });
 });
