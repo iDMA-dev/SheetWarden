@@ -1105,4 +1105,147 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     });
     await expect(adapter.ensureSchema()).resolves.toBeUndefined();
   });
+
+  it('supports registration code in Name field, Google-protected GET /portal/api/hint, and safe password-hint endpoints', async () => {
+    const driveState: MockDriveState = {
+      folders: new Map(),
+      sheets: new Map(),
+      revokedTokens: [],
+    };
+    const kv = new MemoryKVStore();
+    const env: BitwardenWorkerEnv = {
+      BW_KV: kv,
+      JWT_SECRET: 'hint-test-jwt-secret-at-least-32-chars',
+      SERVER_ENC_KEY: bytesToBase64(randomBytes(32)),
+      STORAGE_MODE: 'byo-google-sheets',
+      ENCRYPT_SHEET_AT_REST: 'true',
+      GOOGLE_OAUTH_CLIENT_ID: 'mock-client-id',
+      GOOGLE_OAUTH_CLIENT_SECRET: 'mock-client-secret',
+    };
+    const app = createBitwardenApp({
+      kvFactory: () => kv,
+      googleFetchImpl: createMockGoogleFetch(driveState),
+    });
+    const req = (path: string, init: RequestInit = {}) => {
+      const headers = new Headers(init.headers);
+      if (!headers.has('CF-Connecting-IP')) {
+        headers.set('CF-Connecting-IP', '203.0.113.99');
+      }
+      return app.request(`https://pass.idma.dev${path}`, { ...init, headers }, env);
+    };
+
+    async function portalLogin(who: string): Promise<string> {
+      const start = await req('/portal/auth/google');
+      const state = new URL(start.headers.get('Location')!).searchParams.get('state')!;
+      const cb = await req(
+        `/portal/auth/google/callback?code=${encodeURIComponent(who)}&state=${encodeURIComponent(state)}`,
+      );
+      return extractCookieValue(cb.headers.get('Set-Cookie'), 'hugo_portal_sid');
+    }
+
+    // 1. Alice connects Drive and receives a 1-time registration code
+    const aliceCookie = await portalLogin('alice');
+    const createRes = await req('/portal/api/drive/create-vault', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ folderName: 'Alice_Hint_Vault', sheetName: 'Alice_Hint_Sheet' }),
+    });
+    expect(createRes.status).toBe(200);
+    const { registration } = (await createRes.json()) as {
+      registration: { code: string };
+    };
+
+    // Unauthenticated /portal/api/hint returns 401
+    const unauthHintRes = await req('/portal/api/hint');
+    expect(unauthHintRes.status).toBe(401);
+
+    // Before Bitwarden registration, Alice sees registered=false, hint=null
+    const preHintRes = await req('/portal/api/hint', { headers: { Cookie: aliceCookie } });
+    expect(preHintRes.status).toBe(200);
+    expect(await preHintRes.json()).toEqual({ registered: false, hint: null });
+
+    // 2. Register Alice with Portal code in `name` and personal hint in `masterPasswordHint`
+    const sendVerify = await req('/identity/accounts/register/send-verification-email', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'alice@gmail.com' }),
+    });
+    const emailVerificationToken = (await sendVerify.json()) as string;
+    const aliceHash = bytesToBase64(randomBytes(32));
+
+    const finishRes = await req('/identity/accounts/register/finish', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'alice@gmail.com',
+        name: registration.code,
+        masterPasswordHash: aliceHash,
+        masterPasswordHint: 'My memorable hint 42',
+        userSymmetricKey: '2.alice_sym_key',
+        emailVerificationToken,
+        kdf: 0,
+        kdfIterations: 600000,
+      }),
+    });
+    expect(finishRes.status).toBe(200);
+
+    // 3. Log in and check profile: code cleared from `name`, personal hint preserved
+    const loginRes = await req('/identity/connect/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'password',
+        username: 'alice@gmail.com',
+        password: aliceHash,
+        deviceIdentifier: 'dev-alice-hint',
+        deviceName: 'Desktop',
+      }).toString(),
+    });
+    expect(loginRes.status).toBe(200);
+    const { access_token } = (await loginRes.json()) as { access_token: string };
+
+    const profileRes = await req('/api/accounts/profile', {
+      headers: { Authorization: `Bearer ${access_token}` },
+    });
+    expect(profileRes.status).toBe(200);
+    const profile = (await profileRes.json()) as {
+      name: string | null;
+      masterPasswordHint: string | null;
+    };
+    expect(profile.name).toBeNull();
+    expect(profile.masterPasswordHint).toBe('My memorable hint 42');
+
+    // 4. Google-authenticated Alice fetches her hint via GET /portal/api/hint
+    const hintRes = await req('/portal/api/hint', { headers: { Cookie: aliceCookie } });
+    expect(hintRes.status).toBe(200);
+    expect(hintRes.headers.get('Cache-Control')).toBe('no-store');
+    expect(await hintRes.json()).toEqual({
+      registered: true,
+      hint: 'My memorable hint 42',
+    });
+
+    // 5. Bob (different Google account with his own Sheet) cannot see Alice's hint
+    const bobCookie = await portalLogin('bob');
+    await req('/portal/api/drive/create-vault', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: bobCookie },
+      body: JSON.stringify({ folderName: 'Bob_Vault', sheetName: 'Bob_Sheet' }),
+    });
+    const bobHintRes = await req('/portal/api/hint', { headers: { Cookie: bobCookie } });
+    expect(bobHintRes.status).toBe(200);
+    expect(await bobHintRes.json()).toEqual({ registered: false, hint: null });
+
+    // 6. Public Bitwarden password-hint endpoints never leak Alice's hint
+    for (const path of ['/api/accounts/password-hint', '/identity/accounts/password-hint']) {
+      const publicHintRes = await req(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'alice@gmail.com' }),
+      });
+      expect(publicHintRes.status).toBe(400);
+      const bodyText = await publicHintRes.text();
+      expect(bodyText).not.toContain('My memorable hint 42');
+      expect(bodyText).toContain('Sign in with Google');
+    }
+  });
 });

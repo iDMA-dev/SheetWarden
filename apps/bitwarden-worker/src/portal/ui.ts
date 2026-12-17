@@ -458,7 +458,7 @@ export function renderPortalHtml(): string {
         </div>
 
         <div id="regCodePendingBlock" class="hidden" style="margin-top: 14px;">
-          <label data-i18n-html="regCodeLabelHtml">One-Time Registration Code — required when clicking Create account in Bitwarden (paste into the <strong>Master password hint</strong> field; auto-cleared after signup)</label>
+          <label data-i18n-html="regCodeLabelHtml">One-Time Registration Code — required when clicking Create account in Bitwarden (paste into the <strong>Name</strong> field — auto-cleared after signup — so you can keep <strong>Master password hint</strong> for your personal hint)</label>
           <div class="code-box">
             <span id="regCodeText" style="font-size:16px;font-weight:700;letter-spacing:1.5px;color:#93c5fd;">—</span>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -471,6 +471,13 @@ export function renderPortalHtml(): string {
 
         <div id="regCodeDoneBlock" class="hidden" style="margin-top: 14px;">
           <span class="badge ok" data-i18n="regCodeDoneText">✓ Bitwarden account registered — new signups for this email are permanently locked.</span>
+          <div id="portalHintBlock" style="margin-top: 12px;">
+            <label data-i18n="portalHintLabel">Master Password Hint (protected by your Google login — never emailed or public)</label>
+            <div class="code-box">
+              <span id="portalHintText" style="color: var(--muted);" data-i18n="portalHintHidden">Hidden</span>
+              <button id="toggleHintBtn" type="button" class="btn btn-secondary" style="padding:6px 12px;font-size:12px;" data-i18n="showHintBtn">Show Saved Hint</button>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -499,6 +506,8 @@ export function renderPortalHtml(): string {
     const LANG_STORAGE_KEY = 'hugo_portal_lang';
     let currentState = null;
     let currentLang = 'en';
+    let hintVisible = false;
+    let cachedHint = undefined;
 
     const I18N = {
       vi: {
@@ -571,9 +580,14 @@ export function renderPortalHtml(): string {
         toastCopyUrl: 'Đã copy Server URL!',
         toastCopyBackupUrl: 'Đã copy Backup Server URL!',
         toastCopyEmail: 'Đã copy Email!',
-        regCodeLabelHtml: 'Mã xác nhận đăng ký 1 lần — bắt buộc khi bấm Create account trên Bitwarden (dán vào ô <strong>Master password hint</strong>; tự xóa sau khi tạo xong)',
+        regCodeLabelHtml: 'Mã xác nhận đăng ký 1 lần — bắt buộc khi bấm Create account trên Bitwarden (dán vào ô <strong>Name</strong> — tự xóa sau khi tạo xong — để ô <strong>Master password hint</strong> dành cho gợi ý dễ nhớ của riêng bạn)',
         regenRegCodeBtn: 'Tạo mã mới',
         regCodeDoneText: '✓ Tài khoản Bitwarden đã tạo — đã khóa đăng ký mới cho email này.',
+        portalHintLabel: 'Gợi ý Master Password (chỉ xem được sau khi đăng nhập Google — không gửi email hay lộ công khai)',
+        portalHintHidden: 'Đang ẩn',
+        portalHintEmpty: 'Tài khoản này chưa lưu gợi ý Master Password.',
+        showHintBtn: 'Xem gợi ý đã lưu',
+        hideHintBtn: 'Ẩn gợi ý',
         regCodeExpiredText: 'Mã đã hết hạn hoặc chưa tạo. Bấm "Tạo mã mới" để lấy mã mới.',
         regCodeValidUntilPrefix: 'Có hiệu lực 15 phút (hết hạn lúc ',
         toastCopyRegCode: 'Đã copy Mã xác nhận đăng ký!',
@@ -660,9 +674,14 @@ export function renderPortalHtml(): string {
         toastCopyUrl: 'Copied Server URL!',
         toastCopyBackupUrl: 'Copied Backup Server URL!',
         toastCopyEmail: 'Copied Email!',
-        regCodeLabelHtml: 'One-Time Registration Code — required when clicking Create account in Bitwarden (paste into the <strong>Master password hint</strong> field; auto-cleared after signup)',
+        regCodeLabelHtml: 'One-Time Registration Code — required when clicking Create account in Bitwarden (paste into the <strong>Name</strong> field — auto-cleared after signup — so you can keep <strong>Master password hint</strong> for your personal hint)',
         regenRegCodeBtn: 'Generate New Code',
         regCodeDoneText: '✓ Bitwarden account registered — new signups for this email are permanently locked.',
+        portalHintLabel: 'Master Password Hint (protected by your Google login — never emailed or public)',
+        portalHintHidden: 'Hidden',
+        portalHintEmpty: 'No Master Password Hint was saved for this account.',
+        showHintBtn: 'Show Saved Hint',
+        hideHintBtn: 'Hide Hint',
         regCodeExpiredText: 'Code expired or missing. Click "Generate New Code" to issue a new one.',
         regCodeValidUntilPrefix: 'Valid for 15 minutes (expires at ',
         toastCopyRegCode: 'Copied Registration Code!',
@@ -775,6 +794,26 @@ export function renderPortalHtml(): string {
       }
     }
 
+    function renderHintUi() {
+      const hintEl = $('portalHintText');
+      const btnEl = $('toggleHintBtn');
+      if (!hintEl || !btnEl) return;
+      if (!hintVisible) {
+        hintEl.textContent = t('portalHintHidden');
+        hintEl.style.color = 'var(--muted)';
+        btnEl.textContent = t('showHintBtn');
+        return;
+      }
+      if (cachedHint) {
+        hintEl.textContent = cachedHint;
+        hintEl.style.color = 'var(--text)';
+      } else {
+        hintEl.textContent = t('portalHintEmpty');
+        hintEl.style.color = 'var(--muted)';
+      }
+      btnEl.textContent = t('hideHintBtn');
+    }
+
     function renderState(me) {
       currentState = me;
       $('serverUrlText').textContent = window.location.origin;
@@ -800,6 +839,9 @@ export function renderPortalHtml(): string {
       }
 
       if (!me.authenticated) {
+        hintVisible = false;
+        cachedHint = undefined;
+        renderHintUi();
         $('guestView').classList.remove('hidden');
         $('authedView').classList.add('hidden');
         $('headerActions').classList.add('hidden');
@@ -831,7 +873,11 @@ export function renderPortalHtml(): string {
         if (me.registration && me.registration.registered) {
           $('regCodePendingBlock').classList.add('hidden');
           $('regCodeDoneBlock').classList.remove('hidden');
+          renderHintUi();
         } else {
+          hintVisible = false;
+          cachedHint = undefined;
+          renderHintUi();
           $('regCodePendingBlock').classList.remove('hidden');
           $('regCodeDoneBlock').classList.add('hidden');
           const code = me.registration && me.registration.code;
@@ -845,6 +891,9 @@ export function renderPortalHtml(): string {
           }
         }
       } else {
+        hintVisible = false;
+        cachedHint = undefined;
+        renderHintUi();
         $('bindingStatusBadge').textContent = t('statusNotConnected');
         $('bindingStatusBadge').className = 'badge warn';
         $('bindingDetails').classList.add('hidden');
@@ -1023,6 +1072,26 @@ export function renderPortalHtml(): string {
           await init();
         }
         showToast(t('toastRegenRegCodeOk'));
+      } catch (e) {
+        showToast(e.message, false);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $('toggleHintBtn').addEventListener('click', async () => {
+      if (hintVisible) {
+        hintVisible = false;
+        renderHintUi();
+        return;
+      }
+      const btn = $('toggleHintBtn');
+      btn.disabled = true;
+      try {
+        const res = await api('/portal/api/hint');
+        cachedHint = res.hint || null;
+        hintVisible = true;
+        renderHintUi();
       } catch (e) {
         showToast(e.message, false);
       } finally {

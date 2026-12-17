@@ -659,7 +659,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
         });
         return c.json(
           bwError(
-            `Invalid Portal registration code. Copy the 8-character code shown on ${getOrigin(c)}/ and paste it into the "Master password hint" field.`,
+            `Invalid Portal registration code. Copy the 8-character code shown on ${getOrigin(c)}/ and paste it into the "Name" field (recommended, so "Master password hint" stays free for your personal hint) or the "Master password hint" field.`,
           ),
           400,
         );
@@ -737,6 +737,21 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
   app.post('/identity/accounts/register/finish', (c) => registerUser(c, true));
   app.post('/identity/accounts/register', (c) => registerUser(c, false));
   app.post('/api/accounts/register', (c) => registerUser(c, false));
+
+  const handlePasswordHint = (
+    c: Context<{
+      Bindings: BitwardenWorkerEnv;
+      Variables: { kv: KVStore; auth: AuthVars };
+    }>,
+  ) =>
+    c.json(
+      bwError(
+        `For your security, password hints are never emailed or shown publicly. Sign in with Google at ${getOrigin(c)}/ to view your saved Master Password Hint.`,
+      ),
+      400,
+    );
+  app.post('/api/accounts/password-hint', handlePasswordHint);
+  app.post('/identity/accounts/password-hint', handlePasswordHint);
 
   // OAuth2 Connect Token (Login & Refresh)
   async function handleConnectToken(c: Context<{

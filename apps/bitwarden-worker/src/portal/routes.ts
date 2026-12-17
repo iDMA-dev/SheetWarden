@@ -918,6 +918,49 @@ export function registerPortalRoutes<
     });
   });
 
+  app.get('/portal/api/hint', async (c) => {
+    const auth = await requirePortalSession(c);
+    if (auth instanceof Response) return auth;
+    const kv = c.get('kv');
+    const binding = await getUserStorageBinding(kv, auth.session.email);
+    if (!binding) {
+      return c.json({ error: 'Connect a Google Sheet first.' }, 400);
+    }
+
+    const encryptedRt = binding.encryptedRefreshToken ?? auth.session.encryptedRefreshToken;
+    const refreshToken = await decryptAtRest(
+      c.env.SERVER_ENC_KEY,
+      encryptedRt,
+      oauthRefreshAad(auth.session.email),
+    );
+    const encKey =
+      c.env.ENCRYPT_SHEET_AT_REST !== 'false' ? c.env.SERVER_ENC_KEY : undefined;
+    const oauth = await resolveUserOAuthCredentials(
+      c.env,
+      binding.oauthClientId ? binding : auth.session,
+    );
+
+    const adapter = new GoogleSheetsBitwardenAdapter({
+      authMode: 'oauth-refresh',
+      oauthClientId: oauth.clientId,
+      oauthClientSecret: oauth.clientSecret,
+      refreshToken,
+      userEmail: auth.session.email,
+      spreadsheetId: binding.spreadsheetId,
+      kv,
+      serverEncKey: encKey,
+      fetchImpl: fetchFn,
+    });
+    await adapter.ensureSchema();
+    const user = await adapter.getUserByEmail(auth.session.email);
+
+    c.header('Cache-Control', 'no-store');
+    return c.json({
+      registered: Boolean(user),
+      hint: user?.masterPasswordHint ?? null,
+    });
+  });
+
   app.post('/portal/api/disconnect', async (c) => {
     const cookies = parseCookieHeader(c.req.header('Cookie'));
     const sid = cookies[PORTAL_COOKIE_NAME];
