@@ -70,7 +70,11 @@ export class GoogleSheetsBitwardenAdapter implements BitwardenStorageAdapter {
     this.spreadsheetId = config.spreadsheetId;
     this.kv = config.kv;
     this.serverEncKey = config.serverEncKey;
-    this.fetchFn = config.fetchImpl ?? fetch;
+    const rawFetch = config.fetchImpl;
+    this.fetchFn =
+      !rawFetch || rawFetch === globalThis.fetch
+        ? (input, init) => globalThis.fetch(input, init)
+        : (input, init) => rawFetch(input, init);
   }
 
   private async encodeDataCell(obj: unknown, aad: string): Promise<string> {

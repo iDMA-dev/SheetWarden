@@ -5,6 +5,7 @@ import {
   randomBytes,
 } from '@hugo-pass/crypto-core';
 import {
+  GoogleSheetsBitwardenAdapter,
   MemoryKVStore,
   createBitwardenApp,
   type BitwardenWorkerEnv,
@@ -1027,5 +1028,81 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
       const body = (await res.json()) as { error?: string };
       expect(body.error).toContain('expired or was revoked');
     }
+  });
+
+  it('does not trigger Illegal invocation when fetch enforces global receiver binding', async () => {
+    const baseFetch = createMockGoogleFetch({
+      folders: new Map(),
+      sheets: new Map(),
+      revokedTokens: [],
+    });
+    function strictFetch(
+      this: unknown,
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ): Promise<Response> {
+      if (this !== undefined && this !== globalThis) {
+        return Promise.reject(new TypeError('Illegal invocation'));
+      }
+      return baseFetch(input, init);
+    }
+
+    const kv = new MemoryKVStore();
+    const serverEncKey = bytesToBase64(randomBytes(32));
+    const env: BitwardenWorkerEnv = {
+      BW_KV: kv,
+      JWT_SECRET: 'strict-fetch-jwt-secret-at-least-32-ch',
+      SERVER_ENC_KEY: serverEncKey,
+      STORAGE_MODE: 'byo-google-sheets',
+      ENCRYPT_SHEET_AT_REST: 'true',
+    };
+    const app = createBitwardenApp({
+      kvFactory: () => kv,
+      googleFetchImpl: strictFetch as typeof fetch,
+    });
+    const req = (path: string, init: RequestInit = {}) =>
+      app.request(`https://pass.idma.dev${path}`, init, env);
+
+    const startRes = await req('/portal/auth/google/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clientId: 'strict-test.apps.googleusercontent.com',
+        clientSecret: 'GOCSPX-strict-test-secret',
+      }),
+    });
+    const { authUrl } = (await startRes.json()) as { authUrl: string };
+    const state = new URL(authUrl).searchParams.get('state')!;
+    const cbRes = await req(
+      `/portal/auth/google/callback?code=alice&state=${encodeURIComponent(state)}`,
+    );
+    const cookie = extractCookieValue(cbRes.headers.get('Set-Cookie'), 'hugo_portal_sid');
+
+    const createRes = await req('/portal/api/drive/create-vault', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ folderName: 'SheetWarden_Vault', sheetName: 'SheetWarden_Vault' }),
+    });
+    expect(createRes.status).toBe(200);
+    const createJson = (await createRes.json()) as {
+      ok?: boolean;
+      binding?: { spreadsheetId?: string };
+    };
+    expect(createJson.ok).toBe(true);
+    expect(createJson.binding?.spreadsheetId).toBeTruthy();
+
+    // Direct adapter ensureSchema() with strictFetch receiver guard
+    const adapter = new GoogleSheetsBitwardenAdapter({
+      authMode: 'oauth-refresh',
+      oauthClientId: 'strict-test.apps.googleusercontent.com',
+      oauthClientSecret: 'GOCSPX-strict-test-secret',
+      refreshToken: 'rt_alice',
+      userEmail: 'alice@gmail.com',
+      spreadsheetId: createJson.binding!.spreadsheetId!,
+      kv,
+      serverEncKey,
+      fetchImpl: strictFetch as typeof fetch,
+    });
+    await expect(adapter.ensureSchema()).resolves.toBeUndefined();
   });
 });

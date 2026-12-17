@@ -105,7 +105,11 @@ export class HugoPassClient {
 
   constructor(options: HugoPassClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, '');
-    this.fetchFn = options.fetchImpl ?? fetch;
+    const rawFetch = options.fetchImpl;
+    this.fetchFn =
+      !rawFetch || rawFetch === globalThis.fetch
+        ? (input, init) => globalThis.fetch(input, init)
+        : (input, init) => rawFetch(input, init);
   }
 
   public isUnlocked(): boolean {

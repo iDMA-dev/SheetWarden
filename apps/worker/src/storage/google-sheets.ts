@@ -51,7 +51,11 @@ export class GoogleSheetsStorageAdapter implements VaultStorageAdapter {
     this.privateKeyPem = config.privateKeyPem;
     this.spreadsheetId = config.spreadsheetId;
     this.kv = config.kv;
-    this.fetchFn = config.fetchImpl ?? fetch;
+    const rawFetch = config.fetchImpl;
+    this.fetchFn =
+      !rawFetch || rawFetch === globalThis.fetch
+        ? (input, init) => globalThis.fetch(input, init)
+        : (input, init) => rawFetch(input, init);
   }
 
   private async getAccessToken(): Promise<string> {

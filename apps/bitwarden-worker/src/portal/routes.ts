@@ -339,7 +339,11 @@ export function registerPortalRoutes<
   app: Hono<Env>,
   options: { fetchImpl?: typeof fetch } = {},
 ) {
-  const fetchFn = options.fetchImpl ?? fetch;
+  const rawFetch = options.fetchImpl;
+  const fetchFn: typeof fetch =
+    !rawFetch || rawFetch === globalThis.fetch
+      ? (input, init) => globalThis.fetch(input, init)
+      : (input, init) => rawFetch(input, init);
 
   async function requirePortalSession(
     c: Context<Env>,
