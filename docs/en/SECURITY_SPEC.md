@@ -15,16 +15,38 @@ This specification covers **both** tracks in this repository:
 - Plaintext Master Passwords, `VaultKey`s, login titles, URLs, usernames, passwords, TOTP item seeds, and secure notes never leave the user's device.
 
 ### 2. Server Authentication & Storage Cryptography
-- **Master Password Hash Verification:** The client sends only an authentication hash (`masterPasswordHash`), never the Master Password or Encryption Key. The server re-stretches it with `PBKDF2-SHA256` (100,000 iterations) + per-user random salt and verifies using constant-time comparison.
-- **Layer-2 At-Rest Wrapping (`ENCRYPT_SHEET_AT_REST=true`):** Before writing user records, ciphers, or folders to the user's Google Sheet (`BW_Users`, `BW_Ciphers`, `BW_Folders`), server-stored rows can additionally be wrapped with `AES-256-GCM` (`SERVER_ENC_KEY`) so raw Sheet exports remain doubly opaque.
-- **Google OAuth Refresh Tokens:** Encrypted at rest in Cloudflare D1 using `AES-256-GCM` (`SERVER_ENC_KEY`) with domain-separated AAD (`hugo-bw:oauth-rt:v1:<email>`), ensuring a stolen D1 row cannot be transplanted across users.
+- **Master Password Hash Verification:** The client sends only an authentication hash (`masterPasswordHash`), never the Master Password or Encryption Key. The server re-stretches it with `PBKDF2-SHA256` (100,000 iterations, salt domain `hugo-bw:pw:v1:<salt>`) + per-user random salt and verifies using constant-time comparison.
+- **Layer-2 At-Rest Wrapping (`ENCRYPT_SHEET_AT_REST=true`):** Before writing user records, ciphers, or folders to the user's Google Sheet (`BW_Users`, `BW_Ciphers`, `BW_Folders`), server-stored rows are additionally wrapped with `AES-256-GCM` (`SERVER_ENC_KEY`) as `v1.gcm.<iv>.<ciphertext_and_tag>` bound to the row UUID via AAD.
 - **Formula Injection Protection:** Every Google Sheets API v4 append/update uses `valueInputOption=RAW`.
 
-### 3. Account 2FA, Anti-Replay & Rate Limiting
-- **Account TOTP Secrets:** Encrypted with `AES-256-GCM` and AAD `hugo-bw:totp:v1:<userId>`.
-- **TOTP Anti-Replay:** Verified time-step counters (`±1` step tolerance) are written to D1 (`bw:totp:used:<userId>:<counter>`) with TTL cleanup so a captured 6-digit code cannot be replayed within the same 30-second window.
-- **Rate Limiting:** Login and 2FA endpoints track IP + email failure counters in D1 (blocking after 5 failed attempts per 15-minute window).
-- **Scheduled Cleanup:** A Cloudflare Cron trigger (`0 3 * * *`) prunes expired D1 sessions and temporary challenge records daily.
+#### Domain-Separated AAD & At-Rest Wrapping Table (`apps/bitwarden-worker`)
+
+| Protected Artifact | Storage Location | Cipher / Hash | Domain-Separated AAD / Salt |
+| :--- | :--- | :--- | :--- |
+| `BW_Users` `data_json` cell | Google Sheet (`BW_Users`) | `AES-256-GCM` (`SERVER_ENC_KEY`) | `hugo-bw:sheet:user:v1:<userId>` |
+| `BW_Ciphers` `data_json` cell | Google Sheet (`BW_Ciphers`) | `AES-256-GCM` (`SERVER_ENC_KEY`) | `hugo-bw:sheet:cipher:v1:<cipherId>` |
+| `BW_Folders` `data_json` cell | Google Sheet (`BW_Folders`) | `AES-256-GCM` (`SERVER_ENC_KEY`) | `hugo-bw:sheet:folder:v1:<folderId>` |
+| Google OAuth refresh token | Cloudflare D1 (`kv_store`) | `AES-256-GCM` (`SERVER_ENC_KEY`) | `hugo-bw:oauth-rt:v1:<email>` |
+| BYO Google OAuth Client Secret | Cloudflare D1 (`kv_store`) | `AES-256-GCM` (`SERVER_ENC_KEY`) | `hugo-bw:oauth-cs:v1:<email>` |
+| Pre-auth OAuth state Client Secret | Cloudflare D1 (`kv_store`) | `AES-256-GCM` (`SERVER_ENC_KEY`) | `hugo-bw:oauth-state-cs:v1:<state>` |
+| Cached Google access token | Cloudflare D1 (`kv_store`) | `AES-256-GCM` (`SERVER_ENC_KEY`) | `hugo-bw:google-at:v1:<email>` |
+| Registration fallback code | Cloudflare D1 (`kv_store`) | `AES-256-GCM` (`SERVER_ENC_KEY`) | `hugo-bw:regcode:v1:<email>` |
+| Account 2FA TOTP secret | Google Sheet (`BW_Users`) | `AES-256-GCM` (`SERVER_ENC_KEY`) | `hugo-bw:totp:v1:<userId>` |
+| Client `masterPasswordHash` | Google Sheet (`BW_Users`) | `PBKDF2-SHA256` (100,000 iters) | `hugo-bw:pw:v1:<salt>` |
+
+### 3. Registration Anti-Hijack, Session TTLs, Bitwarden 2026 Compatibility & 2FA
+- **5-Minute Registration Window & Anti-Hijack (`REG_CODE_TTL_SEC = 300`):**
+  - Connecting or opening registration on the Web Portal issues a 5-minute window bound to the normalized client network (`IPv4` exact or `IPv6 /64` prefix via `normalizeClientNetworkId`) plus an 8-character one-time fallback code encrypted in D1 (`hugo-bw:regcode:v1:<email>`).
+  - Same-network registrations pass without requiring manual code entry; cross-network registrations must supply the 8-character code in Bitwarden's `Name` or `Master password hint` field (checked via `SHA-256` + `constantTimeEqualStrings`, stripped before saving `BwUserRecord`, deleted after single use, and rate-limited at 5 failures / 15 minutes).
+  - Two-step registration issues a 30-minute signed `RegisterVerifyClaims` JWT (`1800s`) that preserves Step-1 `name` into `/register/finish`.
+- **Hint Privacy:** Public unauthenticated password-hint endpoints never disclose the user's hint; viewing a stored hint requires an authenticated Google Portal session via `GET /portal/api/hint`.
+- **Session, Cookie & Token TTLs:**
+  - Web Portal session cookie: `HttpOnly`, `SameSite=Lax`, `Secure` (HTTPS), `3600s` (1 hour) TTL.
+  - OAuth pre-auth state: `600s` (10 minutes) TTL.
+  - Bitwarden Access JWT (`HS256` signed with `JWT_SECRET`): `3600s` (1 hour) TTL, checked against `securityStamp` and D1 device record (`30 days` / `2,592,000s` TTL).
+- **Bitwarden 2026 Protocol Compatibility:** `/identity/accounts/prelogin` and `/identity/accounts/prelogin/password` return both flat KDF fields and `kdfSettings: { kdfType, iterations, memory, parallelism }` + `salt: null` (defaulting unknown emails to PBKDF2 `0` / `600000` to avoid account enumeration). Registration persists `accountKeys` (`publicKey`, `privateKey`, `signedPublicKey`, `signatureKeyPair`, `securityState`) and cipher sync preserves per-cipher `key` and `sshKey`.
+- **Account TOTP Secrets & Anti-Replay:** Encrypted with `AES-256-GCM` (`hugo-bw:totp:v1:<userId>`); verified time-step counters (`±1` step tolerance) are written to D1 (`bw:totp:used:<userId>:<counter>`) with TTL cleanup to block replay within the same 30-second window.
+- **Rate Limiting & Scheduled Cleanup:** Login, registration code verification, and 2FA endpoints track IP + email failures in D1 (5 failed attempts per 15-minute window). Cloudflare Cron (`0 3 * * *`) prunes expired D1 records daily.
 
 ---
 

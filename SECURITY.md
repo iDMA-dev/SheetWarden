@@ -14,6 +14,10 @@
    - Used TOTP time-step counters are recorded in D1 (`bw:totp:used:<userId>:<counter>`) to prevent replay attacks within the same 30s window.
    - Login and 2FA verification endpoints enforce IP + email rate limiting (5 failed attempts per 15-minute window).
 5. **Sheet Formula Injection Prevention:** All Google Sheets API v4 writes strictly use `valueInputOption=RAW`.
+6. **5-Minute Registration Lock & Anti-Hijack Rules:**
+   - Connecting a Google Sheet on the Web Portal opens a **5-minute (`300s`) registration window** bound to the user's network (`IPv4` or `IPv6 /64` prefix via `normalizeClientNetworkId`) for seamless registration from the same network without needing an extra code.
+   - Registrations arriving from a different network require an **8-character one-time fallback code** shown on the Portal (pasted into Bitwarden's `Name` or `Master password hint` field). The code is encrypted at rest (`hugo-bw:regcode:v1:<email>`), verified via `SHA-256` + constant-time comparison, stripped before user persistence, single-use consumed, and rate-limited (5 failed attempts per 15-minute window).
+7. **Password Hint Privacy:** Unauthenticated Bitwarden hint endpoints (`/api/accounts/password-hint`) never leak stored hints via public responses or unauthenticated email triggers. Authenticated users can view their saved hint inside the Google-authenticated Web Portal (`GET /portal/api/hint`).
 
 ## Secret Hygiene Rules for Contributors
 
@@ -25,4 +29,4 @@
 
 If you discover a security issue, please report it privately to the maintainers via GitHub Security Advisories on `iDMA-dev/SheetWarden` instead of opening a public issue.
 
-For deep cryptographic details, see [docs/en/SECURITY_SPEC.md](./docs/en/SECURITY_SPEC.md).
+For deep cryptographic details, see [docs/en/SECURITY_SPEC.md](./docs/en/SECURITY_SPEC.md) and the full reviewer package in [docs/en/AI_AUDIT_BRIEF.md](./docs/en/AI_AUDIT_BRIEF.md).

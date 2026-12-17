@@ -123,6 +123,7 @@ Users can audit every line of code running on this server:
 | **Connect Official Bitwarden Clients** | End users connecting Google Drive & Chrome / Desktop / Mobile / 2FA | [docs/en/CONNECT_BITWARDEN_CLIENTS.md](./docs/en/CONNECT_BITWARDEN_CLIENTS.md) |
 | **Security Policy & Vulnerability Reporting** | Security auditors & contributors | [SECURITY.md](./SECURITY.md) |
 | **Cryptography & Security Specification** | Security researchers reviewing threat model, KDF, AAD & 2FA | [docs/en/SECURITY_SPEC.md](./docs/en/SECURITY_SPEC.md) |
+| **AI Security & Architecture Audit Brief** | Independent AI or human reviewers auditing rules & source code | [docs/en/AI_AUDIT_BRIEF.md](./docs/en/AI_AUDIT_BRIEF.md) |
 
 *(Vietnamese documentation starts at [README.vi.md](./README.vi.md).)*
 

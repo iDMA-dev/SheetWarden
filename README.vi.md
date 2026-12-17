@@ -124,6 +124,7 @@ Mọi người đều có thể kiểm tra từng dòng mã nguồn đang chạy
 | **Hướng dẫn kết nối App Bitwarden chính chủ** | Người dùng cuối kết nối Google Drive & cài Chrome / Desktop / Mobile / 2FA | [docs/vi/CONNECT_BITWARDEN_CLIENTS.md](./docs/vi/CONNECT_BITWARDEN_CLIENTS.md) |
 | **Chính sách Bảo mật & Báo lỗi** | Người kiểm định bảo mật & cộng tác viên | [SECURITY.vi.md](./SECURITY.vi.md) |
 | **Đặc tả Bảo mật & Mã hóa** | Chuyên gia bảo mật xem chi tiết Threat Model, KDF, AAD & 2FA | [docs/vi/SECURITY_SPEC.md](./docs/vi/SECURITY_SPEC.md) |
+| **Hồ sơ Quy tắc & Mã nguồn cho AI Kiểm định** | Gửi AI khác / chuyên gia đánh giá độc lập toàn bộ kiến trúc & source | [docs/vi/AI_AUDIT_BRIEF.md](./docs/vi/AI_AUDIT_BRIEF.md) |
 
 *(Phiên bản Tiếng Anh bắt đầu tại [README.md](./README.md).)*
 

@@ -15,3 +15,4 @@ wrangler.local.toml
 .env
 .env.*
 !.dev.vars.example
+hugo-pass-manager-audit.zip

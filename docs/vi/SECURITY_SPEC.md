@@ -15,16 +15,38 @@ Tài liệu đặc tả kiến trúc bảo mật cho **cả hai** nhánh trong k
 - Master Password, `VaultKey`, tiêu đề mục, URL, username, mật khẩu, khóa TOTP và ghi chú tuyệt đối không bao giờ rời khỏi thiết bị ở dạng văn bản thuần (plaintext).
 
 ### 2. Mật mã hóa Xác thực & Lưu trữ phía Server
-- **Kiểm tra Master Password Hash:** Client chỉ gửi bản băm xác thực (`masterPasswordHash`), không gửi Master Password hay khóa giải mã. Server tiếp tục băm kéo giãn bằng `PBKDF2-SHA256` (100.000 vòng) kết hợp muối ngẫu nhiên riêng của từng tài khoản và đối chiếu theo thời gian hằng số (constant-time comparison).
-- **Mã hóa lớp 2 khi lưu Sheet (`ENCRYPT_SHEET_AT_REST=true`):** Trước khi ghi bản ghi người dùng, cipher hoặc thư mục lên Google Sheet (`BW_Users`, `BW_Ciphers`, `BW_Folders`), server bọc thêm một lớp `AES-256-GCM` bằng `SERVER_ENC_KEY`.
-- **Google OAuth Refresh Token:** Được mã hóa trong Cloudflare D1 bằng `AES-256-GCM` (`SERVER_ENC_KEY`) gắn kèm AAD phân tách theo từng email (`hugo-bw:oauth-rt:v1:<email>`), ngăn chặn việc tráo đổi bản ghi giữa các user.
+- **Kiểm tra Master Password Hash:** Client chỉ gửi bản băm xác thực (`masterPasswordHash`), không gửi Master Password hay khóa giải mã. Server tiếp tục băm kéo giãn bằng `PBKDF2-SHA256` (100.000 vòng, miền salt `hugo-bw:pw:v1:<salt>`) kết hợp muối ngẫu nhiên riêng của từng tài khoản và đối chiếu theo thời gian hằng số (constant-time comparison).
+- **Mã hóa lớp 2 khi lưu Sheet (`ENCRYPT_SHEET_AT_REST=true`):** Trước khi ghi bản ghi người dùng, cipher hoặc thư mục lên Google Sheet (`BW_Users`, `BW_Ciphers`, `BW_Folders`), server bọc thêm một lớp `AES-256-GCM` (`SERVER_ENC_KEY`) dưới dạng `v1.gcm.<iv>.<ciphertext_and_tag>` gắn chặt AAD theo UUID từng dòng.
 - **Chống tiêm công thức (Formula Injection):** Mọi lệnh ghi Google Sheets API v4 đều dùng `valueInputOption=RAW`.
 
-### 3. Bảo vệ 2FA Tài khoản, Chống phát lại & Giới hạn tốc độ
-- **Khóa bí mật TOTP của tài khoản:** Mã hóa bằng `AES-256-GCM` với AAD `hugo-bw:totp:v1:<userId>`.
-- **Chống dùng lại mã TOTP (Anti-Replay):** Mỗi bộ đếm bước thời gian TOTP đã xác thực (`±1` bước) được lưu vào D1 (`bw:totp:used:<userId>:<counter>`) kèm TTL để chặn hành vi dùng lại mã 6 số trong cùng cửa sổ 30 giây.
-- **Rate Limiting:** Endpoint đăng nhập và xác thực 2FA đếm số lần thất bại theo IP + email trong D1 (chặn tạm thời sau 5 lần sai trong 15 phút).
-- **Dọn dẹp tự động:** Cloudflare Cron (`0 3 * * *`) tự động xóa các session và challenge D1 đã hết hạn hằng ngày.
+#### Bảng AAD phân tách miền & Mã hóa tĩnh (`apps/bitwarden-worker`)
+
+| Dữ liệu được bảo vệ | Nơi lưu trữ | Thuật toán | Chuỗi AAD / Salt phân tách miền |
+| :--- | :--- | :--- | :--- |
+| Ô `data_json` tab `BW_Users` | Google Sheet (`BW_Users`) | `AES-256-GCM` (`SERVER_ENC_KEY`) | `hugo-bw:sheet:user:v1:<userId>` |
+| Ô `data_json` tab `BW_Ciphers` | Google Sheet (`BW_Ciphers`) | `AES-256-GCM` (`SERVER_ENC_KEY`) | `hugo-bw:sheet:cipher:v1:<cipherId>` |
+| Ô `data_json` tab `BW_Folders` | Google Sheet (`BW_Folders`) | `AES-256-GCM` (`SERVER_ENC_KEY`) | `hugo-bw:sheet:folder:v1:<folderId>` |
+| Google OAuth Refresh Token | Cloudflare D1 (`kv_store`) | `AES-256-GCM` (`SERVER_ENC_KEY`) | `hugo-bw:oauth-rt:v1:<email>` |
+| BYO Google OAuth Client Secret | Cloudflare D1 (`kv_store`) | `AES-256-GCM` (`SERVER_ENC_KEY`) | `hugo-bw:oauth-cs:v1:<email>` |
+| OAuth State Client Secret tạm thời | Cloudflare D1 (`kv_store`) | `AES-256-GCM` (`SERVER_ENC_KEY`) | `hugo-bw:oauth-state-cs:v1:<state>` |
+| Google Access Token cache | Cloudflare D1 (`kv_store`) | `AES-256-GCM` (`SERVER_ENC_KEY`) | `hugo-bw:google-at:v1:<email>` |
+| Mã dự phòng đăng ký 8 ký tự | Cloudflare D1 (`kv_store`) | `AES-256-GCM` (`SERVER_ENC_KEY`) | `hugo-bw:regcode:v1:<email>` |
+| Khóa bí mật 2FA TOTP | Google Sheet (`BW_Users`) | `AES-256-GCM` (`SERVER_ENC_KEY`) | `hugo-bw:totp:v1:<userId>` |
+| `masterPasswordHash` từ client | Google Sheet (`BW_Users`) | `PBKDF2-SHA256` (100.000 vòng) | `hugo-bw:pw:v1:<salt>` |
+
+### 3. Chống chiếm quyền đăng ký, TTL phiên, Tương thích Bitwarden 2026 & 2FA
+- **Cửa sổ đăng ký 5 phút & Chống Hijack (`REG_CODE_TTL_SEC = 300`):**
+  - Khi kết nối Google Sheet hoặc bấm mở đăng ký trên Portal, hệ thống mở cửa sổ 5 phút gắn theo dải mạng (`IPv4` hoặc prefix `IPv6 /64` qua `normalizeClientNetworkId`) kèm mã dự phòng 8 ký tự lưu mã hóa trong D1 (`hugo-bw:regcode:v1:<email>`).
+  - Cùng dải mạng được đăng ký trực tiếp không cần nhập mã; khác mạng phải dán mã 8 ký tự vào ô `Name` hoặc `Master password hint` (kiểm tra `SHA-256` + `constantTimeEqualStrings`, xóa khỏi `name`/`hint` trước khi lưu `BwUserRecord`, dùng 1 lần, giới hạn 5 lần sai / 15 phút).
+  - Đăng ký 2 bước dùng JWT `RegisterVerifyClaims` (hết hạn `1800s` = 30 phút) giữ được trường `name` từ Bước 1 sang `/register/finish`.
+- **Bảo mật Gợi ý Mật khẩu (Hint Privacy):** Các endpoint hint công khai không xác thực không trả về hint; xem hint yêu cầu phiên Portal đã đăng nhập Google (`GET /portal/api/hint`).
+- **Thời hạn Cookie & Token (TTLs):**
+  - Cookie phiên Web Portal: `HttpOnly`, `SameSite=Lax`, `Secure` (HTTPS), `3600s` (1 giờ).
+  - Trạng thái OAuth tạm thời: `600s` (10 phút).
+  - Bitwarden Access JWT (`HS256` ký bằng `JWT_SECRET`): `3600s` (1 giờ), đối chiếu `securityStamp` và trạng thái thiết bị D1 (`30 ngày` / `2.592.000s`).
+- **Tương thích Bitwarden 2026:** `/identity/accounts/prelogin` và `/identity/accounts/prelogin/password` trả về cả trường phẳng lẫn `kdfSettings: { kdfType, iterations, memory, parallelism }` + `salt: null` (email chưa kết nối vẫn trả mặc định PBKDF2 `0` / `600000` để tránh dò tài khoản); hỗ trợ lưu `accountKeys` (`publicKey`, `privateKey`, `signedPublicKey`, `signatureKeyPair`, `securityState`) và giữ nguyên `key`, `sshKey` của từng cipher khi sync.
+- **Bảo vệ 2FA TOTP & Chống phát lại:** Khóa bí mật mã hóa `AES-256-GCM` (`hugo-bw:totp:v1:<userId>`); bộ đếm bước thời gian (`±1` bước) ghi vào D1 (`bw:totp:used:<userId>:<counter>`) kèm TTL để chặn dùng lại mã trong 30 giây.
+- **Giới hạn tốc độ & Dọn dẹp định kỳ:** Đăng nhập, kiểm tra mã đăng ký và 2FA giới hạn 5 lần sai / 15 phút theo IP + email trong D1. Cloudflare Cron (`0 3 * * *`) dọn bản ghi hết hạn hằng ngày.
 
 ---
 
@@ -37,7 +59,7 @@ Tài liệu đặc tả kiến trúc bảo mật cho **cả hai** nhánh trong k
 
 ### 2. Dẫn xuất khóa hai thành phần (2SKD)
 Đầu vào phía client (`packages/crypto-core/src/kdf.ts`):
-- `masterPassword` (chuẩn hóa NFKC), `secretKey` (`HP1-XXXXXX-...`), `email` (chữ thường), `kdfSalt` (32 byte CSPRNG), `kdfParams` (`argon2id`, `m: 65536`, `t: 3`, `p: 1`).
+- `masterPassword` (chuẩn hóa NFKC), `secretKey` (`HP1-XXXXXX-...`), `email` (chữ thường), `kdfSalt` (32 byte CSPRNG), `kdfParams` (`alg: "argon2id"`, `m: 65536`, `t: 3`, `p: 1`).
 
 Các bước dẫn xuất:
 1. `saltInput = HKDF-SHA256(ikm = utf8(email), salt = kdfSalt, info = "hugo-pass:kdf-salt:v1", len = 32)`

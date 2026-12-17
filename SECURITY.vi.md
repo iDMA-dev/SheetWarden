@@ -14,6 +14,10 @@
    - Mỗi mã TOTP đã dùng được ghi nhận counter vào Cloudflare D1 (`bw:totp:used:<userId>:<counter>`) để chặn tấn công dùng lại mã trong cùng chu kỳ 30 giây.
    - Endpoint đăng nhập và xác thực 2FA áp dụng giới hạn tốc độ theo IP + email (tối đa 5 lần sai trong 15 phút).
 5. **Chống tiêm công thức Google Sheet (Formula Injection):** Mọi thao tác ghi qua Google Sheets API v4 đều ép buộc dùng tham số `valueInputOption=RAW`.
+6. **Khóa đăng ký 5 phút & Chống chiếm tài khoản (Anti-Hijack):**
+   - Sau khi kết nối Google Sheet trên Web Portal, hệ thống chỉ mở **cửa sổ đăng ký 5 phút (`300s`)** gắn theo dải mạng hiện tại (`IPv4` hoặc prefix `IPv6 /64` qua `normalizeClientNetworkId`) để người dùng cùng mạng đăng ký mượt mà không cần nhập thêm mã.
+   - Nếu đăng ký từ mạng khác, client bắt buộc phải nhập **mã dự phòng 8 ký tự dùng một lần** hiển thị trên Portal (dán vào ô `Name` hoặc `Master password hint`). Mã được mã hóa khi lưu (`hugo-bw:regcode:v1:<email>`), kiểm tra bằng `SHA-256` + constant-time comparison, tự động xóa khỏi trường `name`/`hint` trước khi lưu user, hủy ngay sau 1 lần dùng và giới hạn tối đa 5 lần thử sai / 15 phút.
+7. **Bảo mật Gợi ý Mật khẩu (Password Hint Privacy):** Các endpoint hint công khai không xác thực (`/api/accounts/password-hint`) tuyệt đối không tiết lộ nội dung hint. Chủ tài khoản chỉ xem lại hint qua Web Portal đã xác thực Google (`GET /portal/api/hint`).
 
 ## Nguyên tắc giữ bí mật cho cộng tác viên
 
@@ -25,4 +29,4 @@
 
 Nếu phát hiện lỗ hổng bảo mật, vui lòng báo cáo riêng tư cho nhóm phát triển qua mục **GitHub Security Advisories** trên repository `iDMA-dev/SheetWarden`, không mở Public Issue để tránh rủi ro cho người dùng đang vận hành.
 
-Xem chi tiết đặc tả mật mã học tại [docs/vi/SECURITY_SPEC.md](./docs/vi/SECURITY_SPEC.md).
+Xem chi tiết đặc tả mật mã học tại [docs/vi/SECURITY_SPEC.md](./docs/vi/SECURITY_SPEC.md) và bộ tài liệu gửi kiểm định AI tại [docs/vi/AI_AUDIT_BRIEF.md](./docs/vi/AI_AUDIT_BRIEF.md).
