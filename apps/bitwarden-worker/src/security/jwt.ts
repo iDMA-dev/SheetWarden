@@ -24,6 +24,7 @@ export interface BwAccessJwtClaims {
 export interface RegisterVerifyClaims {
   typ: 'register_verify';
   email: string;
+  name?: string | null;
   exp: number;
   iat: number;
 }
@@ -134,10 +135,12 @@ export async function signRegisterVerifyJwt(
   secret: string,
   ttlSeconds = 1800,
   nowSec = Math.floor(Date.now() / 1000),
+  name?: string | null,
 ): Promise<string> {
   const claims: RegisterVerifyClaims = {
     typ: 'register_verify',
     email: email.trim().toLowerCase(),
+    name: name ?? null,
     iat: nowSec,
     exp: nowSec + ttlSeconds,
   };

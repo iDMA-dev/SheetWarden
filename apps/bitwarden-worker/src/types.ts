@@ -87,8 +87,19 @@ export interface BwUserRecord {
   masterPasswordHash: string;
   masterPasswordHint: string | null;
   key: string;
+  keyId?: string | null;
   publicKey: string | null;
   privateKey: string | null;
+  signedPublicKey?: string | null;
+  signatureKeyPair?: {
+    signatureAlgorithm?: string;
+    wrappedSigningKey: string;
+    verifyingKey: string;
+  } | null;
+  securityState?: {
+    securityState: string;
+    securityVersion: number;
+  } | null;
   kdf: number; // 0 = PBKDF2-SHA256, 1 = Argon2id
   kdfIterations: number;
   kdfMemory: number | null;

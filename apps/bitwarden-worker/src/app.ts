@@ -40,6 +40,8 @@ import {
   resetRateLimit,
 } from './security/rate-limit.js';
 import {
+  buildAccountKeys,
+  buildUserDecryptionOptions,
   serializeCipher,
   serializeFolder,
   serializeProfile,
@@ -436,15 +438,26 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
   app.get('/api/config', (c) => {
     const origin = getOrigin(c);
     return c.json({
-      version: '2024.12.0',
+      version: '2026.6.0',
       gitHash: 'sheetwarden',
-      server: null,
+      server: {
+        name: 'SheetWarden',
+        url: 'https://github.com/iDMA-Dev/SheetWarden',
+      },
+      settings: {
+        disableUserRegistration: false,
+        suppressOnboardingInterstitials: false,
+      },
       environment: {
         vault: origin,
         api: `${origin}/api`,
         identity: `${origin}/identity`,
         notifications: `${origin}/notifications`,
         sso: `${origin}/sso`,
+      },
+      push: {
+        pushTechnology: 0,
+        vapidPublicKey: null,
       },
       featureStates: {},
       object: 'config',
@@ -494,9 +507,9 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
 
   // Registration (Multi-User BYO Google Sheet)
   app.post('/identity/accounts/register/send-verification-email', async (c) => {
-    let body: { email?: string } = {};
+    let body: { email?: string; name?: string } = {};
     try {
-      body = (await c.req.json()) as { email?: string };
+      body = (await c.req.json()) as { email?: string; name?: string };
     } catch {
       return c.json(bwError('Invalid JSON'), 400);
     }
@@ -505,6 +518,10 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
     if (!email || !email.includes('@')) {
       return c.json(bwError('Valid email is required'), 400);
     }
+    const regName =
+      typeof body.name === 'string' && body.name.trim()
+        ? body.name.trim().slice(0, 100)
+        : null;
     if (!isEmailAllowedForPortal(email, c.env)) {
       return c.json(bwError('Email is not allowed to register on this server.'), 403);
     }
@@ -543,7 +560,13 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
       }
     }
 
-    const token = await signRegisterVerifyJwt(email, c.env.JWT_SECRET);
+    const token = await signRegisterVerifyJwt(
+      email,
+      c.env.JWT_SECRET,
+      1800,
+      Math.floor(Date.now() / 1000),
+      regName,
+    );
     return c.json(token);
   });
 
@@ -558,29 +581,121 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
     try {
       body = (await c.req.json()) as Record<string, unknown>;
     } catch {
+      console.warn('[sheetwarden register 400]', 'invalid_json');
       return c.json(bwError('Invalid JSON'), 400);
     }
 
     const email = String(body.email ?? '').trim().toLowerCase();
-    const masterPasswordHash = String(body.masterPasswordHash ?? '');
-    const key = String(body.userSymmetricKey ?? body.key ?? '');
-    let name = body.name ? String(body.name) : null;
+    const mpAuth = (body.masterPasswordAuthentication ??
+      body.MasterPasswordAuthentication ??
+      body.masterPasswordAuthenticationData) as Record<string, unknown> | undefined;
+    const mpUnlock = (body.masterPasswordUnlock ??
+      body.MasterPasswordUnlock ??
+      body.masterPasswordUnlockData) as Record<string, unknown> | undefined;
+
+    const masterPasswordHash = String(
+      body.masterPasswordHash ??
+        mpAuth?.masterPasswordAuthenticationHash ??
+        mpAuth?.MasterPasswordAuthenticationHash ??
+        mpAuth?.hash ??
+        mpAuth?.masterPasswordHash ??
+        '',
+    );
+    const key = String(
+      body.userSymmetricKey ??
+        body.key ??
+        mpUnlock?.masterKeyWrappedUserKey ??
+        mpUnlock?.masterKeyEncryptedUserKey ??
+        mpUnlock?.key ??
+        '',
+    );
+    const keyId =
+      typeof mpUnlock?.containedKeyId === 'string' && mpUnlock.containedKeyId
+        ? mpUnlock.containedKeyId
+        : null;
+
+    const kdfObj = (mpAuth?.kdf ??
+      mpAuth?.Kdf ??
+      mpUnlock?.kdf ??
+      mpUnlock?.Kdf ??
+      body) as Record<string, unknown>;
+    const parsedKdf = Number(kdfObj.kdfType ?? kdfObj.kdf ?? body.kdf ?? 0);
+    const parsedKdfIterations = Number(
+      kdfObj.iterations ?? kdfObj.kdfIterations ?? body.kdfIterations ?? 600000,
+    );
+    const rawKdfMemory = kdfObj.memory ?? kdfObj.kdfMemory ?? body.kdfMemory;
+    const rawKdfParallelism =
+      kdfObj.parallelism ?? kdfObj.kdfParallelism ?? body.kdfParallelism;
+
     let hint = body.masterPasswordHint ? String(body.masterPasswordHint) : null;
-    const keys = (body.userAsymmetricKeys ?? body.keys) as
+    const accountKeysRaw = (body.accountKeys ?? body.AccountKeys) as
+      | Record<string, unknown>
+      | undefined;
+    const legacyKeys = (body.userAsymmetricKeys ?? body.keys) as
       | { publicKey?: string; encryptedPrivateKey?: string }
       | undefined;
+    const pkePair = (accountKeysRaw?.publicKeyEncryptionKeyPair ??
+      accountKeysRaw?.PublicKeyEncryptionKeyPair) as
+      | { publicKey?: string; wrappedPrivateKey?: string; signedPublicKey?: string }
+      | undefined;
+    const sigPairRaw = (accountKeysRaw?.signatureKeyPair ??
+      accountKeysRaw?.SignatureKeyPair) as
+      | { signatureAlgorithm?: string; wrappedSigningKey?: string; verifyingKey?: string }
+      | undefined;
+    const secStateRaw = (accountKeysRaw?.securityState ??
+      accountKeysRaw?.SecurityState) as
+      | { securityState?: string; securityVersion?: number }
+      | undefined;
+
+    const publicKey =
+      pkePair?.publicKey ??
+      (accountKeysRaw?.accountPublicKey as string | undefined) ??
+      legacyKeys?.publicKey ??
+      null;
+    const privateKey =
+      pkePair?.wrappedPrivateKey ??
+      (accountKeysRaw?.userKeyEncryptedAccountPrivateKey as string | undefined) ??
+      legacyKeys?.encryptedPrivateKey ??
+      null;
+    const signedPublicKey = pkePair?.signedPublicKey ?? null;
+    const signatureKeyPair =
+      sigPairRaw?.wrappedSigningKey && sigPairRaw?.verifyingKey
+        ? {
+            ...(sigPairRaw.signatureAlgorithm
+              ? { signatureAlgorithm: sigPairRaw.signatureAlgorithm }
+              : {}),
+            wrappedSigningKey: sigPairRaw.wrappedSigningKey,
+            verifyingKey: sigPairRaw.verifyingKey,
+          }
+        : null;
+    const securityState =
+      typeof secStateRaw?.securityState === 'string' &&
+      typeof secStateRaw?.securityVersion === 'number'
+        ? {
+            securityState: secStateRaw.securityState,
+            securityVersion: secStateRaw.securityVersion,
+          }
+        : null;
 
     if (!email || !masterPasswordHash || !key) {
+      console.warn('[sheetwarden register 400]', 'missing_required_fields');
       return c.json(bwError('Missing required registration fields'), 400);
     }
 
+    let verifiedName: string | null = null;
     if (requireVerifyToken) {
-      const verifyToken = String(body.emailVerificationToken ?? '');
+      const verifyToken = String(body.emailVerificationToken ?? '')
+        .trim()
+        .replace(/^"|"$/g, '');
       const verified = await verifyRegisterVerifyJwt(verifyToken, c.env.JWT_SECRET);
       if (!verified || verified.email !== email) {
+        console.warn('[sheetwarden register 400]', 'invalid_verify_token');
         return c.json(bwError('Invalid or expired email verification token'), 400);
       }
+      verifiedName = verified.name ?? null;
     }
+
+    let name = body.name ? String(body.name) : verifiedName;
 
     if (!isEmailAllowedForPortal(email, c.env)) {
       return c.json(bwError('Email is not allowed to register on this server.'), 403);
@@ -595,6 +710,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
       binding = resolved.binding;
     } catch (err) {
       if (err instanceof StorageNotConnectedError) {
+        console.warn('[sheetwarden register 400]', 'storage_not_connected');
         return c.json(bwError(err.message), 400);
       }
       throw err;
@@ -602,6 +718,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
 
     await storage.ensureSchema();
     if (await storage.getUserByEmail(email)) {
+      console.warn('[sheetwarden register 400]', 'already_registered');
       return c.json(bwError('Email is already registered.'), 400);
     }
 
@@ -623,6 +740,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
         email,
       );
       if (!activeCode) {
+        console.warn('[sheetwarden register 400]', 'reg_window_expired');
         return c.json(
           bwError(
             `Registration is currently locked or expired. Open ${getOrigin(c)}/ and click "Open Registration (5 min)" first.`,
@@ -660,6 +778,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
           status: 'FAILURE',
           detail: email,
         });
+        console.warn('[sheetwarden register 400]', 'reg_network_or_code_mismatch');
         return c.json(
           bwError(
             `Registration from a different network requires the 8-character Portal code. Open ${getOrigin(c)}/ on the same network (no code needed), or paste the 8-character code into the "Name" or "Master password hint" field.`,
@@ -691,17 +810,21 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
       masterPasswordHash: serverHash,
       masterPasswordHint: hint,
       key,
-      publicKey: keys?.publicKey ?? null,
-      privateKey: keys?.encryptedPrivateKey ?? null,
-      kdf: Number(body.kdf ?? 0),
-      kdfIterations: Number(body.kdfIterations ?? 600000),
+      keyId,
+      publicKey,
+      privateKey,
+      signedPublicKey,
+      signatureKeyPair,
+      securityState,
+      kdf: parsedKdf,
+      kdfIterations: parsedKdfIterations,
       kdfMemory:
-        body.kdfMemory !== undefined && body.kdfMemory !== null
-          ? Number(body.kdfMemory)
+        rawKdfMemory !== undefined && rawKdfMemory !== null
+          ? Number(rawKdfMemory)
           : null,
       kdfParallelism:
-        body.kdfParallelism !== undefined && body.kdfParallelism !== null
-          ? Number(body.kdfParallelism)
+        rawKdfParallelism !== undefined && rawKdfParallelism !== null
+          ? Number(rawKdfParallelism)
           : null,
       securityStamp: generateUuid(),
       revisionDate: nowMs,
@@ -732,7 +855,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
     });
 
     return c.json({
-      object: 'register',
+      object: requireVerifyToken ? 'registerFinish' : 'register',
       captchaBypassToken: null,
     });
   }
@@ -853,6 +976,9 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
         KdfParallelism: user.kdfParallelism,
         ResetMasterPassword: false,
         ForcePasswordReset: false,
+        MasterPasswordPolicy: { Object: 'masterPasswordPolicy' },
+        AccountKeys: buildAccountKeys(user),
+        UserDecryptionOptions: buildUserDecryptionOptions(user),
         scope: 'api offline_access',
       });
     }
@@ -1083,6 +1209,9 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
       KdfParallelism: user.kdfParallelism,
       ResetMasterPassword: false,
       ForcePasswordReset: false,
+      MasterPasswordPolicy: { Object: 'masterPasswordPolicy' },
+      AccountKeys: buildAccountKeys(user),
+      UserDecryptionOptions: buildUserDecryptionOptions(user),
       scope: 'api offline_access',
       ...(issuedTwoFactorToken ? { TwoFactorToken: issuedTwoFactorToken } : {}),
     });

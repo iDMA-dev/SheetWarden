@@ -4,8 +4,54 @@ import type {
   BwUserRecord,
 } from './types.js';
 
+export function buildUserDecryptionOptions(user: BwUserRecord) {
+  const out: Record<string, unknown> = {
+    hasMasterPassword: true,
+    masterPasswordUnlock: {
+      kdf: {
+        kdfType: user.kdf,
+        iterations: user.kdfIterations,
+        memory: user.kdfMemory,
+        parallelism: user.kdfParallelism,
+      },
+      masterKeyEncryptedUserKey: user.key,
+      masterKeyWrappedUserKey: user.key,
+      salt: user.email.trim().toLowerCase(),
+      ...(user.keyId ? { containedKeyId: user.keyId } : {}),
+    },
+    object: 'userDecryptionOptions',
+  };
+  if (user.keyId) {
+    out.userKeyId = user.keyId;
+  }
+  return out;
+}
+
+export function buildAccountKeys(user: BwUserRecord) {
+  if (!user.privateKey) return null;
+  return {
+    publicKeyEncryptionKeyPair: {
+      wrappedPrivateKey: user.privateKey,
+      publicKey: user.publicKey,
+      signedPublicKey: user.signedPublicKey ?? null,
+      object: 'publicKeyEncryptionKeyPair',
+    },
+    securityState: user.securityState ?? null,
+    signatureKeyPair: user.signatureKeyPair
+      ? {
+          wrappedSigningKey: user.signatureKeyPair.wrappedSigningKey,
+          verifyingKey: user.signatureKeyPair.verifyingKey,
+          object: 'signatureKeyPair',
+        }
+      : null,
+    object: 'privateKeys',
+  };
+}
+
 export function serializeProfile(user: BwUserRecord) {
   return {
+    _status: 2,
+    accountKeys: buildAccountKeys(user),
     id: user.id,
     name: user.name,
     email: user.email,
@@ -23,6 +69,7 @@ export function serializeProfile(user: BwUserRecord) {
     avatarColor: null,
     creationDate: user.createdAt,
     organizations: [],
+    organizationsNew: [],
     providers: [],
     providerOrganizations: [],
     object: 'profile',
@@ -89,7 +136,9 @@ export function serializeSync(
       object: 'domains',
     },
     policies: [],
+    policiesNew: [],
     sends: [],
+    userDecryption: buildUserDecryptionOptions(user),
     object: 'sync',
   };
 }

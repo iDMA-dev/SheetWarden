@@ -1420,4 +1420,285 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
       Date.now = realNow;
     }
   });
+
+  it('supports Bitwarden 2026 RegisterDataCur + accountKeys, IPv6 /64 same-network matching, and Step 1 name JWT fallback', async () => {
+    const driveState: FakeDriveState = {
+      folders: new Map(),
+      sheets: new Map(),
+      revokedTokens: [],
+    };
+    const kv = new MemoryKVStore();
+    const env: BitwardenWorkerEnv = {
+      BW_KV: kv,
+      JWT_SECRET: 'bw-2026-v2-jwt-secret-at-least-32-chars!!',
+      SERVER_ENC_KEY: bytesToBase64(randomBytes(32)),
+      STORAGE_MODE: 'byo-google-sheets',
+      ENCRYPT_SHEET_AT_REST: 'true',
+      GOOGLE_OAUTH_CLIENT_ID: 'mock-client-id',
+      GOOGLE_OAUTH_CLIENT_SECRET: 'mock-client-secret',
+    };
+    const app = createBitwardenApp({
+      kvFactory: () => kv,
+      googleFetchImpl: createMockGoogleFetch(driveState),
+    });
+    const req = (path: string, ip: string, init: RequestInit = {}) => {
+      const headers = new Headers(init.headers);
+      headers.set('CF-Connecting-IP', ip);
+      return app.request(`https://pass.idma.dev${path}`, { ...init, headers }, env);
+    };
+
+    async function portalLogin(who: string, ip: string): Promise<string> {
+      const start = await req('/portal/auth/google', ip);
+      const state = new URL(start.headers.get('Location')!).searchParams.get('state')!;
+      const cb = await req(
+        `/portal/auth/google/callback?code=${encodeURIComponent(who)}&state=${encodeURIComponent(state)}`,
+        ip,
+      );
+      return extractCookieValue(cb.headers.get('Set-Cookie'), 'hugo_portal_sid');
+    }
+
+    // Check updated /api/config metadata
+    const cfgRes = await req('/api/config', '2402:800:61c4:12ab:1111:2222:3333:4444');
+    expect(cfgRes.status).toBe(200);
+    const cfgJson = (await cfgRes.json()) as {
+      version: string;
+      server: { name: string } | null;
+      settings: { disableUserRegistration: boolean };
+    };
+    expect(cfgJson.version).toBe('2026.6.0');
+    expect(cfgJson.server?.name).toBe('SheetWarden');
+    expect(cfgJson.settings.disableUserRegistration).toBe(false);
+
+    // 1. Alice connects Sheet from macOS browser IPv6 address (same /64 prefix)
+    const aliceMacIpv6 = '2402:800:61c4:12ab:1111:2222:3333:4444';
+    const aliceCookie = await portalLogin('alice', aliceMacIpv6);
+    const aliceCreate = await req('/portal/api/drive/create-vault', aliceMacIpv6, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ folderName: 'Alice_2026', sheetName: 'Alice_2026_Sheet' }),
+    });
+    expect(aliceCreate.status).toBe(200);
+
+    // 2. Windows Bitwarden Desktop on SAME home Wi-Fi (/64) has a different RFC 4941 IPv6 privacy suffix
+    const aliceWinIpv6 = '2402:800:61c4:12ab:aaaa:bbbb:cccc:dddd';
+    const sendVerify1 = await req('/identity/accounts/register/send-verification-email', aliceWinIpv6, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'alice@gmail.com', name: 'Hugo' }),
+    });
+    expect(sendVerify1.status).toBe(200);
+    const verifyToken1 = (await sendVerify1.json()) as string;
+    const aliceAuthHash = bytesToBase64(randomBytes(32));
+
+    // Bitwarden Desktop 2026 register/finish payload: NO top-level masterPasswordHash, userSymmetricKey, or name
+    const finishRes1 = await req('/identity/accounts/register/finish', aliceWinIpv6, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'alice@gmail.com',
+        emailVerificationToken: verifyToken1,
+        masterPasswordHint: 'KB@7**1',
+        masterPasswordAuthentication: {
+          kdf: { kdfType: 0, iterations: 600000, memory: null, parallelism: null },
+          salt: 'alice@gmail.com',
+          masterPasswordAuthenticationHash: aliceAuthHash,
+        },
+        masterPasswordUnlock: {
+          kdf: { kdfType: 0, iterations: 600000, memory: null, parallelism: null },
+          salt: 'alice@gmail.com',
+          masterKeyWrappedUserKey: '2.alice_wrapped_user_key',
+          containedKeyId: 'key-id-alice-v2',
+        },
+        accountKeys: {
+          publicKeyEncryptionKeyPair: {
+            wrappedPrivateKey: '2.alice_wrapped_priv_key',
+            publicKey: 'alice_pub_key_b64',
+            signedPublicKey: '2.alice_signed_pub_key',
+          },
+          signatureKeyPair: {
+            signatureAlgorithm: 'ed25519',
+            wrappedSigningKey: '2.alice_wrapped_sig_key',
+            verifyingKey: 'alice_verifying_key_b64',
+          },
+          securityState: {
+            securityState: 'alice_sec_state_b64',
+            securityVersion: 2,
+          },
+        },
+      }),
+    });
+    expect(finishRes1.status).toBe(200);
+    expect(await finishRes1.json()).toEqual({
+      object: 'registerFinish',
+      captchaBypassToken: null,
+    });
+
+    // 3. Password login returns UserDecryptionOptions + AccountKeys
+    const loginRes = await req('/identity/connect/token', aliceWinIpv6, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'password',
+        username: 'alice@gmail.com',
+        password: aliceAuthHash,
+        deviceIdentifier: 'dev-win-2026',
+        deviceName: 'Windows Desktop',
+      }).toString(),
+    });
+    expect(loginRes.status).toBe(200);
+    const loginJson = (await loginRes.json()) as {
+      access_token: string;
+      refresh_token: string;
+      UserDecryptionOptions: {
+        hasMasterPassword: boolean;
+        userKeyId?: string;
+        masterPasswordUnlock: {
+          masterKeyWrappedUserKey: string;
+          masterKeyEncryptedUserKey: string;
+          containedKeyId?: string;
+          salt: string;
+          kdf: { kdfType: number; iterations: number };
+        };
+      };
+      AccountKeys: {
+        publicKeyEncryptionKeyPair: {
+          wrappedPrivateKey: string;
+          publicKey: string;
+          signedPublicKey: string;
+        };
+        signatureKeyPair: {
+          wrappedSigningKey: string;
+          verifyingKey: string;
+        };
+        securityState: { securityState: string; securityVersion: number };
+      };
+    };
+    expect(loginJson.UserDecryptionOptions.hasMasterPassword).toBe(true);
+    expect(loginJson.UserDecryptionOptions.userKeyId).toBe('key-id-alice-v2');
+    expect(loginJson.UserDecryptionOptions.masterPasswordUnlock.masterKeyWrappedUserKey).toBe(
+      '2.alice_wrapped_user_key',
+    );
+    expect(loginJson.UserDecryptionOptions.masterPasswordUnlock.containedKeyId).toBe(
+      'key-id-alice-v2',
+    );
+    expect(loginJson.AccountKeys.publicKeyEncryptionKeyPair.signedPublicKey).toBe(
+      '2.alice_signed_pub_key',
+    );
+    expect(loginJson.AccountKeys.signatureKeyPair.verifyingKey).toBe(
+      'alice_verifying_key_b64',
+    );
+    expect(loginJson.AccountKeys.securityState).toEqual({
+      securityState: 'alice_sec_state_b64',
+      securityVersion: 2,
+    });
+
+    // 4. Refresh token also returns UserDecryptionOptions & AccountKeys
+    const refreshRes = await req('/identity/connect/token', aliceWinIpv6, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: loginJson.refresh_token,
+      }).toString(),
+    });
+    expect(refreshRes.status).toBe(200);
+    const refreshJson = (await refreshRes.json()) as typeof loginJson;
+    expect(refreshJson.UserDecryptionOptions.masterPasswordUnlock.masterKeyWrappedUserKey).toBe(
+      '2.alice_wrapped_user_key',
+    );
+    expect(refreshJson.AccountKeys.signatureKeyPair.verifyingKey).toBe(
+      'alice_verifying_key_b64',
+    );
+
+    // 5. /api/sync carries profile.name from Step 1 JWT, accountKeys, and userDecryption
+    const syncRes = await req('/api/sync', aliceWinIpv6, {
+      headers: { Authorization: `Bearer ${loginJson.access_token}` },
+    });
+    expect(syncRes.status).toBe(200);
+    const syncJson = (await syncRes.json()) as {
+      profile: {
+        name: string | null;
+        masterPasswordHint: string | null;
+        accountKeys: { publicKeyEncryptionKeyPair: { publicKey: string } };
+      };
+      userDecryption: { masterPasswordUnlock: { masterKeyWrappedUserKey: string } };
+    };
+    expect(syncJson.profile.name).toBe('Hugo');
+    expect(syncJson.profile.masterPasswordHint).toBe('KB@7**1');
+    expect(syncJson.profile.accountKeys.publicKeyEncryptionKeyPair.publicKey).toBe(
+      'alice_pub_key_b64',
+    );
+    expect(syncJson.userDecryption.masterPasswordUnlock.masterKeyWrappedUserKey).toBe(
+      '2.alice_wrapped_user_key',
+    );
+
+    // 6. Different IPv6 /64 network using 8-char Portal code in Step 1 Name (omitted in Step 2)
+    const bobHostIpv6 = '2402:800:61c4:12ab::1';
+    const bobRemoteIpv6 = '2402:800:9999:ffff::2';
+    const bobCookie = await portalLogin('bob', bobHostIpv6);
+    const bobCreate = await req('/portal/api/drive/create-vault', bobHostIpv6, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: bobCookie },
+      body: JSON.stringify({ folderName: 'Bob_2026', sheetName: 'Bob_2026_Sheet' }),
+    });
+    expect(bobCreate.status).toBe(200);
+    const bobCreateJson = (await bobCreate.json()) as {
+      registration: { code: string };
+    };
+
+    const bobVerify = await req('/identity/accounts/register/send-verification-email', bobRemoteIpv6, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'bob@gmail.com', name: bobCreateJson.registration.code }),
+    });
+    expect(bobVerify.status).toBe(200);
+    const bobVerifyToken = (await bobVerify.json()) as string;
+    const bobHash = bytesToBase64(randomBytes(32));
+
+    const bobFinish = await req('/identity/accounts/register/finish', bobRemoteIpv6, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'bob@gmail.com',
+        emailVerificationToken: bobVerifyToken,
+        masterPasswordHint: 'My personal hint',
+        masterPasswordAuthentication: {
+          kdf: { kdfType: 0, iterations: 600000 },
+          salt: 'bob@gmail.com',
+          masterPasswordAuthenticationHash: bobHash,
+        },
+        masterPasswordUnlock: {
+          kdf: { kdfType: 0, iterations: 600000 },
+          salt: 'bob@gmail.com',
+          masterKeyWrappedUserKey: '2.bob_wrapped_key',
+        },
+        accountKeys: {
+          userKeyEncryptedAccountPrivateKey: '2.bob_priv_key',
+          accountPublicKey: 'bob_pub_key',
+        },
+      }),
+    });
+    expect(bobFinish.status).toBe(200);
+
+    const bobLogin = await req('/identity/connect/token', bobRemoteIpv6, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'password',
+        username: 'bob@gmail.com',
+        password: bobHash,
+        deviceIdentifier: 'dev-bob-remote',
+        deviceName: 'Windows',
+      }).toString(),
+    });
+    expect(bobLogin.status).toBe(200);
+    const { access_token: bobToken } = (await bobLogin.json()) as { access_token: string };
+    const bobProfile = (await (
+      await req('/api/accounts/profile', bobRemoteIpv6, {
+        headers: { Authorization: `Bearer ${bobToken}` },
+      })
+    ).json()) as { name: string | null; masterPasswordHint: string | null };
+    expect(bobProfile.name).toBeNull();
+    expect(bobProfile.masterPasswordHint).toBe('My personal hint');
+  });
 });

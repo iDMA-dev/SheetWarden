@@ -35,7 +35,43 @@ const REG_CODE_TTL_SEC = 5 * 60;
 const REG_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 /**
- * Computes a short privacy-preserving hash of the client IP address for same-network verification.
+ * Normalizes IPv4/IPv6 client addresses so devices sharing a home IPv6 /64 prefix match cleanly.
+ */
+export function normalizeClientNetworkId(ip: string): string {
+  const trimmed = ip.trim();
+  if (!trimmed || !trimmed.includes(':')) return trimmed;
+
+  const zoneIdx = trimmed.indexOf('%');
+  const clean = (zoneIdx === -1 ? trimmed : trimmed.slice(0, zoneIdx)).toLowerCase();
+
+  const v4Mapped = clean.match(/^(?:::ffff:|(?:0+:){5}ffff:)(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (v4Mapped?.[1]) {
+    return v4Mapped[1];
+  }
+
+  let groups: string[];
+  if (clean.includes('::')) {
+    const parts = clean.split('::');
+    if (parts.length > 2) return trimmed;
+    const left = parts[0] ? parts[0].split(':') : [];
+    const right = parts[1] ? parts[1].split(':') : [];
+    const missing = 8 - (left.length + right.length);
+    if (missing < 0) return trimmed;
+    groups = [...left, ...Array<string>(missing).fill('0'), ...right];
+  } else {
+    groups = clean.split(':');
+  }
+
+  if (groups.length !== 8 || groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) {
+    return trimmed;
+  }
+
+  const padded = groups.map((g) => g.padStart(4, '0'));
+  return `${padded.slice(0, 4).join(':')}::/64`;
+}
+
+/**
+ * Computes a short privacy-preserving hash of the client IP/network for same-network verification.
  */
 export async function getClientIpHash(c: Context): Promise<string | null> {
   const ip =
@@ -43,7 +79,7 @@ export async function getClientIpHash(c: Context): Promise<string | null> {
     c.req.header('X-Forwarded-For')?.split(',')[0]?.trim() ||
     '';
   if (!ip) return null;
-  return (await sha256Hex(ip)).slice(0, 16);
+  return (await sha256Hex(normalizeClientNetworkId(ip))).slice(0, 16);
 }
 
 export function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
