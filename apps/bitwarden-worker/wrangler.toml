@@ -6,13 +6,23 @@ compatibility_date = "2024-12-01"
 # so your personal Cloudflare `account_id` and D1 `database_id` are never committed.
 
 [vars]
-# Supported modes: "byo-google-sheets" (multi-user BYO Drive), "google-sheets" (single/shared Service Account), "memory"
+# Supported modes: "byo-google-sheets" (multi-user BYO Drive), "google-sheets" (single/shared Service Account)
 STORAGE_MODE = "byo-google-sheets"
 ENCRYPT_SHEET_AT_REST = "true"
+# Active key ID for v2.gcm.<kid> envelope encryption (supports rotation via SERVER_ENC_KEY_PREVIOUS)
+SERVER_ENC_KEY_ID = "k1"
+# Fixed canonical HTTPS base URL in production (prevents Host-header OAuth redirect / JWT issuer spoofing)
+# PUBLIC_BASE_URL = "https://pass.example.com"
 # Optional backup/failover domain shown on the Web Portal (e.g., "https://pass2.example.com")
 BACKUP_SERVER_URL = ""
+# Optional comma-separated additional origins allowed for Bitwarden CORS (extension origins are always allowed)
+ALLOWED_BW_ORIGINS = ""
 # Optional comma-separated email allowlist (empty = open to any user connecting Google Drive)
 ALLOWED_EMAILS = ""
+# Optional: "true" lets same-network registrations skip the 8-char code (off by default for public deployments)
+ALLOW_SAME_IP_REGISTRATION = "false"
+# Set to "true" during scheduled key-rotation / legacy-Sheet migration windows to freeze vault writes cleanly (HTTP 503)
+MAINTENANCE_READ_ONLY = "false"
 # Optional: Google OAuth Web Client ID & Google Picker config (secret GOOGLE_OAUTH_CLIENT_SECRET via `wrangler secret put`)
 GOOGLE_OAUTH_CLIENT_ID = ""
 GOOGLE_PICKER_API_KEY = ""

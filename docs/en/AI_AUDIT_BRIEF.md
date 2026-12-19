@@ -1,12 +1,14 @@
-🌐 **English** | [Tiếng Việt](../vi/AI_AUDIT_BRIEF.md) · [← Back to README](../../README.md)
+🌐 **English** | [Tiếng Việt](../vi/AI_AUDIT_BRIEF.md) · [← Back to README](../../README.md) · [Security Spec](SECURITY_SPEC.md)
 
 # Hugo Password Manager (SheetWarden) — AI Security & Architecture Audit Brief
 
-This document packages the complete security rules, trust boundaries, cryptographic invariants, source code map, and known architectural trade-offs for **Hugo Password Manager** (`iDMA-dev/SheetWarden`), so any independent AI or human security auditor can evaluate the entire codebase without guessing.
+This document packages the current hardened security rules, trust boundaries, cryptographic invariants, source code map, and explicit architectural limitations for **Hugo Password Manager** (`iDMA-dev/SheetWarden`).
+
+> **Release Scope:** Only **`apps/bitwarden-worker`** (backed by transactional Cloudflare D1) is production-supported. The experimental 2SKD worker (`apps/worker`) binds eventually consistent Cloudflare KV (`HUGO_PASS_KV`), lacks atomic CAS primitives, and is explicitly excluded from production releases.
 
 ---
 
-## 1. Architecture & Trust Boundaries
+## 1. Architecture & Trust Boundaries (`apps/bitwarden-worker`)
 
 ```
 ┌─────────────────────────────────────┐
@@ -22,13 +24,17 @@ This document packages the complete security rules, trust boundaries, cryptograp
                    ▼
 ┌─────────────────────────────────────┐
 │ Cloudflare Worker (apps/bitwarden-  │
-│ worker) + Cloudflare D1 (kv_store)  │
-│ • Stateless API + Web Portal UI     │
-│ • PBKDF2 re-stretch (100k iters)    │
-│ • AES-256-GCM Layer-2 wrapping      │
-│   (ENCRYPT_SHEET_AT_REST=true)      │
-│ • Encrypted OAuth tokens + 2FA TOTP │
-│ • Rate limits, JWTs, reg locks      │
+│ worker) + Cloudflare D1 (kv_store,  │
+│ rate_limits, security_audit_logs)   │
+│ • Fail-closed secret validation     │
+│ • Streaming 413 body limit + Zod v4 │
+│ • D1 user security lock + decoupled │
+│   monotonic revision counter        │
+│ • HKDF purpose-keyed v2.gcm.<kid>   │
+│   fail-closed Layer-2 encryption    │
+│ • Family-scoped refresh rotation    │
+│ • Browser-bound PKCE + OIDC sub +   │
+│   client-PBKDF2 Sheet rebind guard  │
 └──────────────────┬──────────────────┘
                    │ HTTPS (Google OAuth drive.file)
                    ▼
@@ -36,110 +42,52 @@ This document packages the complete security rules, trust boundaries, cryptograp
 │ Each User's Own Google Drive/Sheet  │
 │ • Tabs: BW_Users, BW_Ciphers,       │
 │   BW_Folders, BW_AuditLogs          │
-│ • data_json cells hold v1.gcm.*     │
+│ • data_json cells hold v2.gcm.<kid> │
 │   wrapping Bitwarden E2EE payloads  │
 └─────────────────────────────────────┘
 ```
 
-### Trust Assumptions
-1. **Untrusted Google Drive / Sheet Snapshot:** An attacker obtaining read access to the user's Google Sheet sees only random UUIDs, timestamps, hashed IPs (`BW_AuditLogs`), and `v1.gcm.*` ciphertexts (`SERVER_ENC_KEY` + Bitwarden E2EE). Neither Google nor an attacker with only the Sheet can read passwords or even user metadata.
-2. **Untrusted Server Operator (Layer-1 Zero-Knowledge):** Even if the Cloudflare Worker operator possesses `SERVER_ENC_KEY` and decrypts Layer-2 `v1.gcm.*` cells, all item secrets (`name`, `username`, `password`, `notes`, `uris`, `totp`, `fields`, `key`, `sshKey`) remain Bitwarden client-encrypted (`2.<iv>|<ct>|<mac>`) under the user's Master Password-derived key. Master Password is never sent to the server.
-3. **Per-User Storage & BYO Google OAuth Isolation:** Every user connects their own Google Drive folder/Spreadsheet on the Web Portal (`drive.file` scope) and may optionally supply their own Google Cloud OAuth Client ID & Secret (`hugo-bw:oauth-cs:v1:<email>`).
+### Trust Boundaries & Realistic Guarantees
+1. **Google Sheet Read-Only Compromise:** Sees random UUIDs, timestamps, pseudonymized IP hashes (`BW_AuditLogs`), and `v2.gcm.<kid>` ciphertexts wrapping Bitwarden E2EE payloads. No vault secrets or encrypted user records can be read.
+2. **Google Sheet Write Compromise (Without `SERVER_ENC_KEY`):** Cannot forge valid `BW_Users`, `BW_Ciphers`, or `BW_Folders` rows, alter `masterPasswordHash`, disable 2FA, tamper with `securityStamp`, or induce plaintext fallback (`StorageIntegrityError` fails closed). **Explicit limit:** Deleting rows or restoring an entire Sheet in-place to an earlier valid encrypted snapshot cannot be detected solely from the Sheet.
+3. **Worker Operator / `SERVER_ENC_KEY` Compromise (Layer-1 E2EE):** Layer-1 item payloads (`name`, `username`, `password`, `notes`, `uris`, `totp`, `fields`, `key`, `sshKey`) stay Bitwarden client-encrypted. However, the server sees normalized email addresses, Google OIDC `sub`, timestamps, UUIDs, IP hashes, OAuth/Sheet bindings, and `masterPasswordHash` pre-auth verifiers.
+4. **Cloudflare D1 Compromise:** Stored OAuth secrets, PKCE verifiers, and Google access tokens remain encrypted (`v2.gcm.*` with `SERVER_ENC_KEY`).
 
 ---
 
-## 2. Security Rules & Cryptographic Invariants
+## 2. Hardened Security Controls & Invariants
 
-### A. Bitwarden Zero-Knowledge & Server Authentication
-- **Client KDF & Prelogin:** `/identity/accounts/prelogin` and `/identity/accounts/prelogin/password` return both flat KDF keys (`kdf`, `kdfIterations`, `kdfMemory`, `kdfParallelism`) and Bitwarden 2026 `kdfSettings: { kdfType, iterations, memory, parallelism }` + `salt: null`. Unknown emails return default PBKDF2 (`0`, `600000`) to prevent account enumeration.
-- **Server Password Stretching:** Client sends `masterPasswordHash` (authentication hash), stretched server-side using `PBKDF2-SHA256` (`100,000` iterations, domain `hugo-bw:pw:v1:<salt>`) + 16-byte random salt, verified in constant time (`constantTimeEqualStrings`).
-- **Bitwarden 2026 Key Preservation:** Registration persists `accountKeys` (`publicKey`, `privateKey`, `signedPublicKey`, `signatureKeyPair`, `securityState`) and `keyId`; cipher sync preserves per-cipher `key` and `sshKey`.
-
-### B. Double-Layer At-Rest Encryption & Domain-Separated AADs
-All server-side AES-256-GCM encryption uses 96-bit CSPRNG IVs formatted as `v1.gcm.<base64url(iv)>.<base64url(ciphertext_and_tag)>` via `SERVER_ENC_KEY` (32 bytes):
-
-| Protected Artifact | Storage | Cipher / Hash | Domain-Separated AAD / Salt |
-| :--- | :--- | :--- | :--- |
-| `BW_Users` `data_json` | Google Sheet | `AES-256-GCM` | `hugo-bw:sheet:user:v1:<userId>` |
-| `BW_Ciphers` `data_json` | Google Sheet | `AES-256-GCM` | `hugo-bw:sheet:cipher:v1:<cipherId>` |
-| `BW_Folders` `data_json` | Google Sheet | `AES-256-GCM` | `hugo-bw:sheet:folder:v1:<folderId>` |
-| Google OAuth Refresh Token | D1 (`kv_store`) | `AES-256-GCM` | `hugo-bw:oauth-rt:v1:<email>` |
-| BYO Google OAuth Client Secret | D1 (`kv_store`) | `AES-256-GCM` | `hugo-bw:oauth-cs:v1:<email>` |
-| Pre-auth OAuth State Client Secret | D1 (`kv_store`) | `AES-256-GCM` | `hugo-bw:oauth-state-cs:v1:<state>` |
-| Cached Google Access Token | D1 (`kv_store`) | `AES-256-GCM` | `hugo-bw:google-at:v1:<email>` |
-| Registration Fallback Code | D1 (`kv_store`) | `AES-256-GCM` | `hugo-bw:regcode:v1:<email>` |
-| Account 2FA TOTP Secret | Google Sheet | `AES-256-GCM` | `hugo-bw:totp:v1:<userId>` |
-| Client `masterPasswordHash` | Google Sheet | `PBKDF2-SHA256` (100k) | `hugo-bw:pw:v1:<salt>` |
-
-### C. Registration Anti-Hijack, 2FA, Rate Limiting & Sheet Safety
-- **5-Minute Registration Window (`REG_CODE_TTL_SEC = 300`):** Connecting a Sheet or clicking "Open Registration (5 min)" opens a 300s registration lock bound to the client's normalized network (`IPv4` exact or `IPv6 /64` prefix via `normalizeClientNetworkId`) plus an 8-character one-time fallback code stored encrypted in D1.
-  - Same-network registrations pass seamlessly without entering the code.
-  - Cross-network registrations must paste the 8-character code into Bitwarden's `Name` or `Master password hint` field. Verification hashes with `SHA-256` and compares in constant time, strips the code from `name`/`hint` before saving `BwUserRecord`, deletes the code on first use, and rate-limits failures (`5` attempts / `15` min).
-  - Step-1 verified email JWT (`RegisterVerifyClaims`, `1800s` TTL) carries Step-1 `name` into `/register/finish`.
-- **Hint Privacy:** Public `/api/accounts/password-hint` never leaks stored hints; authenticated users read their hint only via Google-authenticated `GET /portal/api/hint`.
-- **2FA TOTP & Anti-Replay:** Supports RFC 6238 TOTP (`±1` step tolerance), records used counters in D1 (`bw:totp:used:<userId>:<counter>`), and provides recovery codes (`32` hex chars).
-- **Session & Cookie Security:** Web Portal cookies are `HttpOnly; SameSite=Lax; Path=/` (plus `Secure` on HTTPS, `3600s` TTL); OAuth state TTL is `600s`; Bitwarden Access JWT (`HS256` via `JWT_SECRET`, `3600s` TTL) checks `securityStamp` and D1 device revocation (`30d` TTL).
-- **Formula Injection & Operational Hygiene:** Google Sheets API v4 writes strictly enforce `valueInputOption=RAW`. Daily Cloudflare Cron (`0 3 * * *`) cleans expired D1 entries.
-
-### D. Repository Secret Hygiene Rules
-- Never commit `.dev.vars`, `wrangler.local.toml`, `*.pem`, Service Account JSON files, Cloudflare `account_id`, D1 `database_id`, `JWT_SECRET`, or `SERVER_ENC_KEY`.
+- **Fail-Closed Storage & Safe Chunked CLI Rotation (`src/storage/google-sheets.ts`, `migration.ts`, `src/cli/migrate-sheet.ts`):** When `ENCRYPT_SHEET_AT_REST` is enabled (enforced on startup unless `ALLOW_UNENCRYPTED_SHEET_IN_DEV=true`), plaintext cells, malformed base64, invalid IV/tag, unknown envelope versions, mismatched column-A row IDs, duplicate row IDs/emails, or cross-user ownership mismatches fail closed with `StorageIntegrityError`. Deletes clear rows in place (`__DELETED__`) rather than shifting indices via `deleteDimension`. Standalone bundled CLI (`scripts/migrate-sheet-encryption.mjs`) upgrades plaintext, `v1.gcm.*`, and `v2.gcm.<oldKid>.*` rows (including nested `encryptedTotpSecret`) under `bw:lock:sheet:<spreadsheetId>` coordination (draining in-flight writes before snapshotting) with per-chunk pre-write row-ID/cell verification (`CONCURRENT_MODIFICATION`), paired with `MAINTENANCE_READ_ONLY=true` write-freeze (covering all write routes including `/api/accounts/register` and OAuth `/portal/auth/google*`), `--restore` / `restoreSheetFromMigrationBackup()`, and `rotateKvEncryptedSecrets()`.
+- **Decoupled Revision & Ordered Sheet+Vault Write Serialization (`src/app.ts`, `src/security/locks.ts`):** Vault CRUD updates only D1 `bw:revision_date:<userId>` (`bumpUserRevision`), never rewriting `BW_Users`. All folder/cipher/import writes, registrations, `BW_Users` security writes, and Sheet rebinds/disconnects serialize in lexicographical order across BOTH `bw:lock:vault:<userId>` and `bw:lock:sheet:<spreadsheetId>`, renew leases via heartbeat, verify `lease.assertHeld()` before every Sheets commit (`VaultWriteLockLostError` -> `503`), and check `assertActiveSheetBinding` (`409`); security writes re-read `freshUser` and verify `securityStamp` + `authGeneration` (`401`).
+- **Key Versioning & HKDF Domain Separation (`src/security/crypto.ts`, `src/security/jwt.ts`):** `SERVER_ENC_KEY` supports keyring rotation (`SERVER_ENC_KEY_ID`, `SERVER_ENC_KEY_PREVIOUS`) and HKDF-SHA256 purpose keys (`sheet`, `oauth-rt`, `oauth-cs`, `oauth-state`, `oauth-pkce`, `google-at`, `totp`, `regcode`). `JWT_SECRET` (>= 32 bytes) uses HKDF separation for `access` and `register_verify` tokens.
+- **Family-Scoped Refresh & Security Resets (`src/security/sessions.ts`, `src/app.ts`):** `BwDeviceRecord` binds `securityStamp`, `authGeneration`, and `tokenFamilyId`. Refresh uses `consumeOnce` + `compareAndSwap` and `revokeDeviceFamilyIfMatching` so stale-family replays reject `400` without revoking newer sessions on the same `deviceIdentifier`. Password/KDF/2FA recovery revokes all user sessions and increments `authGeneration`.
+- **Strict Pending-Owner Lockdown & Write-Verified Reconnect (`src/portal/routes.ts`, `ui.ts`, `assets.ts`, `storage/google-drive.ts`):** Requires 8-character Portal code pasted into `Name` on signup by default (`ALLOW_SAME_IP_REGISTRATION=false`), binds Google OIDC `sub` (`bw:binding:sub:<subId>`), probes write access (`capabilities.canEdit` + `GET`/`PUT BW_Users!A1:C1`) before replacing OAuth credentials, locks down Portal sessions when a legacy registered binding lacks `googleSub` (`403` on hint, disconnect, Drive browsing, Sheet actions, reg code until `/portal/api/owner/verify` succeeds), enforces browser-bound PKCE `S256` OAuth, strict CSRF/CSP, and per-folder/per-cipher parity (`409`) on Sheet rebinding.
+- **Body Limits, Zod v4 & Atomic D1 Tests (`src/security/body-limit.ts`, `validation.ts`, `rate-limit.ts`, `storage/d1-kv.ts`, `tests/d1-real-sqlite.test.ts`):** Streaming `413` caps, prototype-pollution-safe JSON parsing, KDF caps, atomic D1 rate limits/audit chains (`0002_security_state.sql`), verified against real `node:sqlite` (`DatabaseSync`).
 
 ---
 
 ## 3. Complete Source Code Map
 
 ### Primary Production Track (`apps/bitwarden-worker`)
-- [`apps/bitwarden-worker/src/index.ts`](../../apps/bitwarden-worker/src/index.ts) — Cloudflare Worker entrypoint (`fetch` & `scheduled` cron cleanup).
-- [`apps/bitwarden-worker/src/app.ts`](../../apps/bitwarden-worker/src/app.ts) — Bitwarden-compatible REST + Identity routes (`/api/config`, `/prelogin`, `/register/*`, `/connect/token`, `/api/sync`, `/api/ciphers*`, `/api/folders*`, `/api/two-factor*`, `/api/audit`), CORS, auth middleware, rate limiting.
-- [`apps/bitwarden-worker/src/serializers.ts`](../../apps/bitwarden-worker/src/serializers.ts) — Bitwarden-compatible JSON serializers for profile, ciphers (`key`, `sshKey`), folders, and sync payloads.
-- [`apps/bitwarden-worker/src/types.ts`](../../apps/bitwarden-worker/src/types.ts) — Worker env bindings, D1 KV interface, Bitwarden & Portal record interfaces.
-- [`apps/bitwarden-worker/src/portal/routes.ts`](../../apps/bitwarden-worker/src/portal/routes.ts) — Web Portal auth, Google OAuth (`drive.file`, per-user BYO OAuth), Drive folder/sheet selection, registration code issuance, Google-protected hint endpoint.
-- [`apps/bitwarden-worker/src/portal/ui.ts`](../../apps/bitwarden-worker/src/portal/ui.ts) — Bilingual (EN default / VI toggle) Portal HTML/CSS/JS UI.
-- [`apps/bitwarden-worker/src/security/crypto.ts`](../../apps/bitwarden-worker/src/security/crypto.ts) — `PBKDF2-SHA256` (100k), `AES-256-GCM` at-rest helpers, `SERVER_ENC_KEY` decoding, SHA-256 helpers.
-- [`apps/bitwarden-worker/src/security/jwt.ts`](../../apps/bitwarden-worker/src/security/jwt.ts) — HMAC-SHA256 JWT signing/verification for access tokens and email verification tokens.
-- [`apps/bitwarden-worker/src/security/rate-limit.ts`](../../apps/bitwarden-worker/src/security/rate-limit.ts) — D1-backed sliding/window failure counters.
-- [`apps/bitwarden-worker/src/storage/google-sheets.ts`](../../apps/bitwarden-worker/src/storage/google-sheets.ts) — Google Sheets v4 adapter (`BW_Users`, `BW_Ciphers`, `BW_Folders`, `BW_AuditLogs`), Layer-2 `AES-256-GCM` wrapping, `RAW` writes, descending row deletion.
-- [`apps/bitwarden-worker/src/storage/google-drive.ts`](../../apps/bitwarden-worker/src/storage/google-drive.ts) — Google OAuth code exchange/refresh and Drive v3 folder/spreadsheet helpers.
-- [`apps/bitwarden-worker/src/storage/d1-kv.ts`](../../apps/bitwarden-worker/src/storage/d1-kv.ts) — Cloudflare D1 `kv_store` adapter with TTL enforcement and pruning.
-- [`apps/bitwarden-worker/src/storage/memory.ts`](../../apps/bitwarden-worker/src/storage/memory.ts) & [`interface.ts`](../../apps/bitwarden-worker/src/storage/interface.ts) — Storage abstraction and in-memory test adapter.
-- [`apps/bitwarden-worker/migrations/0001_init.sql`](../../apps/bitwarden-worker/migrations/0001_init.sql) — D1 schema (`kv_store` + `idx_kv_expires_at`).
-- [`apps/bitwarden-worker/tests/`](../../apps/bitwarden-worker/tests/) — Protocol, multi-user BYO isolation, and D1 KV Vitest suites.
+- [`apps/bitwarden-worker/src/index.ts`](../../apps/bitwarden-worker/src/index.ts) & [`app.ts`](../../apps/bitwarden-worker/src/app.ts) — Entrypoint, Bitwarden routes, `MAINTENANCE_READ_ONLY`, `withVaultWriteLock`, KV-only `bumpUserRevision`, family-scoped refresh.
+- [`apps/bitwarden-worker/src/portal/routes.ts`](../../apps/bitwarden-worker/src/portal/routes.ts), [`ui.ts`](../../apps/bitwarden-worker/src/portal/ui.ts), [`assets.ts`](../../apps/bitwarden-worker/src/portal/assets.ts) — OIDC `sub` binding, `drive.file` pre-flight check, `/portal/api/owner/verify`, PKCE + browser-bound OAuth, CSRF, CSP, client PBKDF2 rebind UI + per-item parity checks.
+- [`apps/bitwarden-worker/src/security/`](../../apps/bitwarden-worker/src/security/) — `secrets.ts`, `locks.ts` (`withVaultWriteLock`), `crypto.ts`, `jwt.ts`, `body-limit.ts`, `validation.ts`, `cors.ts`, `rate-limit.ts`, `sessions.ts` (`revokeDeviceFamilyIfMatching`), `audit.ts`.
+- [`apps/bitwarden-worker/src/storage/`](../../apps/bitwarden-worker/src/storage/) — `google-sheets.ts`, `google-drive.ts` (`sub` cross-validation), `schemas.ts`, `errors.ts`, `migration.ts` (`rotateToActiveKey`, chunk verification, `restoreSheetFromMigrationBackup`, `rotateKvEncryptedSecrets`), `d1-kv.ts`, `memory.ts`.
+- [`apps/bitwarden-worker/src/cli/migrate-sheet.ts`](../../apps/bitwarden-worker/src/cli/migrate-sheet.ts) & [`scripts/migrate-sheet-encryption.mjs`](../../apps/bitwarden-worker/scripts/migrate-sheet-encryption.mjs) — Standalone bundled Node migration & rotation CLI.
+- [`apps/bitwarden-worker/migrations/`](../../apps/bitwarden-worker/migrations/) — `0001_init.sql` & `0002_security_state.sql`.
+- [`apps/bitwarden-worker/tests/`](../../apps/bitwarden-worker/tests/) — Protocol, BYO multi-user, D1 KV mock, real SQLite D1 (`d1-real-sqlite.test.ts`), and 26-scenario security regression suites.
 
-### Shared Packages & Experimental Track
-- [`packages/crypto-core/`](../../packages/crypto-core/) — Shared RFC 6238 TOTP, AES-256-GCM envelope, Argon2id/HKDF 2SKD primitives, domain matching, password generator, tests.
-- [`packages/shared-types/`](../../packages/shared-types/) & [`packages/vault-client/`](../../packages/vault-client/) & [`apps/worker/`](../../apps/worker/) — Experimental 2SKD standalone client/worker track.
+### Experimental / Non-Production Modules
+- [`packages/crypto-core/`](../../packages/crypto-core/) — Shared RFC 6238 TOTP, AES-256-GCM, and 2SKD Argon2id/HKDF primitives.
+- [`packages/shared-types/`](../../packages/shared-types/) — Strict Zod v4 schemas.
+- [`packages/vault-client/`](../../packages/vault-client/) & [`apps/worker/`](../../apps/worker/) — Experimental 2SKD track (**excluded from production release** due to Cloudflare KV eventual consistency).
 
 ---
 
-## 4. Known Design Trade-Offs & Audit Focus Checklist
+## 4. Residual Architectural Limits (Honest Disclosures)
 
-When reviewing this codebase, pay special attention to:
-1. **Layer-2 Recovery Dependency:** With `ENCRYPT_SHEET_AT_REST=true`, raw Google Sheet cells are unreadable without `SERVER_ENC_KEY`. Users must rely on Bitwarden's encrypted `.json` export for server-independent recovery (or operators must safeguard `SERVER_ENC_KEY`).
-2. **D1 Compromise Blast Radius:** Cloudflare D1 holds AES-256-GCM encrypted Google OAuth refresh tokens (`SERVER_ENC_KEY`). If both D1 and `SERVER_ENC_KEY` were compromised, an attacker could read the Sheet (`v1.gcm.*` decrypted) **but still cannot decrypt vault passwords** because Layer-1 Bitwarden E2EE keys never touch the server.
-3. **Cloudflare Workers PBKDF2 Iteration Cap (100,000):** Web Crypto on Cloudflare Workers limits `PBKDF2` to 100,000 iterations server-side; client-side KDF (`600,000+` PBKDF2 or Argon2id) already protects the pre-authentication hash in transit.
-4. **Known Device Endpoint (`/api/devices/knowndevice`):** Currently returns `true` for Bitwarden Desktop 2026 login flow compatibility; evaluate whether email/device fingerprinting or stricter behavior is desired.
-5. **Portal Cookie CSRF vs API CORS:** Portal mutating routes use `SameSite=Lax` cookies; audit whether explicit Origin/CSRF token verification should be added on `/portal/api/*` POST endpoints.
-6. **Single-Account-Per-Sheet Design:** Each Google Sheet binds one Bitwarden account; audit `BW_Ciphers` batch scaling and Google Sheets API rate limits for large vaults.
-
----
-
-## 5. Ready-to-Use Review Prompt for Another AI
-
-Copy and paste the prompt below along with `hugo-pass-manager-audit.zip` (or the public GitHub repository `https://github.com/iDMA-dev/SheetWarden`):
-
-```text
-Please perform a thorough, adversarial security, cryptography, and architecture audit of Hugo Password Manager (SheetWarden).
-
-Start by reading:
-1. SECURITY.md and docs/en/SECURITY_SPEC.md
-2. docs/en/AI_AUDIT_BRIEF.md
-3. apps/bitwarden-worker/src/ (especially app.ts, portal/routes.ts, security/crypto.ts, security/jwt.ts, storage/google-sheets.ts, storage/d1-kv.ts)
-4. packages/crypto-core/src/
-
-Please evaluate and report:
-1. Any cryptographic weaknesses, AAD misuse, IV reuse risks, timing side-channels, or Zero-Knowledge boundary leaks.
-2. Authentication, session/cookie, CSRF, CORS, registration lock/anti-hijack, 2FA/TOTP anti-replay, or rate-limiting bypasses.
-3. Google OAuth / Drive / Sheets API risks (token leakage, formula injection, partial failures, multi-user isolation flaws).
-4. Bitwarden 2026 client protocol compatibility or reliability issues.
-5. Prioritized findings (Critical / High / Medium / Low / Informational) with exact file paths, line numbers, attack scenarios, and concrete fixes.
-```
+1. **In-Place Full-Sheet Rollback:** Without an external monotonic ledger per row/snapshot, restoring an entire Sheet in-place to an older encrypted backup cannot be detected from Sheet rows alone.
+2. **Metadata Visibility:** Server observes normalized emails, Google OIDC `sub`, UUIDs, timestamps, pseudonymized IP hashes, and Sheet bindings.
+3. **JavaScript Memory Lifetime:** `wipeBytes()` clears typed array buffers best-effort; V8 immutable strings and GC copies cannot be guaranteed scrubbed.
+4. **Google Account Deletion Risk:** Google account compromise can delete Drive files; users must keep Bitwarden encrypted `.json` backups.
+5. **Experimental 2SKD Scope:** `apps/worker` must not be deployed to production on Cloudflare KV.

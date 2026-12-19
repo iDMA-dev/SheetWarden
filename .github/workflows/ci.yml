@@ -1,0 +1,64 @@
+name: Security & CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies cleanly
+        run: npm ci
+
+      - name: Typecheck all workspaces
+        run: npm run typecheck
+
+      - name: Run unit, integration, and security regression tests
+        run: npm test
+
+      - name: Verify production Worker bundle dry-run, KDF bundle sync & Node migration CLI
+        run: |
+          npm run build:portal-kdf -w @hugo-pass/bitwarden-worker
+          git diff --exit-code apps/bitwarden-worker/src/portal/kdf-bundle.ts
+          npm run dry-run
+          node apps/bitwarden-worker/scripts/migrate-sheet-encryption.mjs --help
+
+      - name: Audit production and dev dependencies
+        run: |
+          npm audit --omit=dev --audit-level=high
+          npm audit --audit-level=high
+
+      - name: Secret & local config hygiene check
+        run: |
+          if git ls-files | grep -E '(\.dev\.vars$|wrangler\.local\.toml$|\.pem$|service-account.*\.json$)'; then
+            echo "Forbidden local secret or config file is tracked in git!"
+            exit 1
+          fi
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const { readFileSync } = require("node:fs");
+            const files = execFileSync("git", ["ls-files", "--", ":!*.test.ts", ":!*.example"], { encoding: "utf8" })
+              .trim().split("\n").filter(Boolean);
+            const secretRe = /GOCSPX-[A-Za-z0-9_-]{10,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\r\n]+[A-Za-z0-9+/=\r\n]{40,}/g;
+            let found = false;
+            for (const f of files) {
+              const txt = readFileSync(f, "utf8");
+              if (secretRe.test(txt)) {
+                console.error("Potential hardcoded secret detected in tracked file:", f);
+                found = true;
+              }
+            }
+            if (found) process.exit(1);
+          '

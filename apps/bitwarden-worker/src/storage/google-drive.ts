@@ -1,3 +1,6 @@
+import { base64UrlToBytes, bytesToUtf8 } from '@hugo-pass/crypto-core';
+import { redactSensitiveText } from '../security/audit.js';
+
 const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const GOOGLE_USERINFO_URL = 'https://openidconnect.googleapis.com/v1/userinfo';
@@ -14,12 +17,17 @@ export interface DriveFileInfo {
   parents?: string[];
   modifiedTime?: string;
   webViewLink?: string;
+  trashed?: boolean;
+  capabilities?: {
+    canEdit?: boolean;
+  };
 }
 
 export function buildGoogleAuthUrl(params: {
   clientId: string;
   redirectUri: string;
   state: string;
+  codeChallenge?: string;
 }): string {
   const query = new URLSearchParams({
     client_id: params.clientId,
@@ -31,7 +39,49 @@ export function buildGoogleAuthUrl(params: {
     include_granted_scopes: 'true',
     state: params.state,
   });
+  if (params.codeChallenge) {
+    query.set('code_challenge', params.codeChallenge);
+    query.set('code_challenge_method', 'S256');
+  }
   return `${GOOGLE_AUTH_URL}?${query.toString()}`;
+}
+
+function validateGoogleIdTokenClaims(
+  idToken: string,
+  expectedClientId: string,
+  expectedEmail: string,
+): string | undefined {
+  const parts = idToken.split('.');
+  if (parts.length !== 3 || !parts[1]) {
+    throw new Error('Google OAuth returned malformed id_token');
+  }
+  const claims = JSON.parse(bytesToUtf8(base64UrlToBytes(parts[1]))) as {
+    iss?: string;
+    aud?: string;
+    sub?: string;
+    email?: string;
+    email_verified?: boolean;
+    exp?: number;
+  };
+  if (
+    claims.iss !== 'https://accounts.google.com' &&
+    claims.iss !== 'accounts.google.com'
+  ) {
+    throw new Error('Google id_token issuer mismatch');
+  }
+  if (claims.aud !== expectedClientId) {
+    throw new Error('Google id_token audience mismatch');
+  }
+  if (claims.email_verified !== true) {
+    throw new Error('Google account email is not verified');
+  }
+  if (claims.email && claims.email.trim().toLowerCase() !== expectedEmail) {
+    throw new Error('Google id_token email mismatch');
+  }
+  if (typeof claims.exp === 'number' && claims.exp <= Math.floor(Date.now() / 1000)) {
+    throw new Error('Google id_token is expired');
+  }
+  return claims.sub?.trim() || undefined;
 }
 
 export async function exchangeGoogleAuthCode(params: {
@@ -39,48 +89,78 @@ export async function exchangeGoogleAuthCode(params: {
   redirectUri: string;
   clientId: string;
   clientSecret: string;
+  codeVerifier?: string;
   fetchImpl?: typeof fetch;
 }): Promise<{
   accessToken: string;
   refreshToken?: string;
   expiresIn: number;
   email: string;
+  sub: string;
 }> {
   const fetchFn = params.fetchImpl ?? fetch;
+  const formBody = new URLSearchParams({
+    code: params.code,
+    client_id: params.clientId,
+    client_secret: params.clientSecret,
+    redirect_uri: params.redirectUri,
+    grant_type: 'authorization_code',
+  });
+  if (params.codeVerifier) {
+    formBody.set('code_verifier', params.codeVerifier);
+  }
+
   const tokenResp = await fetchFn(GOOGLE_TOKEN_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      code: params.code,
-      client_id: params.clientId,
-      client_secret: params.clientSecret,
-      redirect_uri: params.redirectUri,
-      grant_type: 'authorization_code',
-    }).toString(),
+    body: formBody.toString(),
   });
 
   if (!tokenResp.ok) {
-    const errText = await tokenResp.text();
+    const errText = redactSensitiveText(await tokenResp.text());
     throw new Error(`Google OAuth token exchange failed (${tokenResp.status}): ${errText}`);
   }
 
   const tokenData = (await tokenResp.json()) as {
-    access_token: string;
+    access_token?: string;
     refresh_token?: string;
     expires_in?: number;
+    id_token?: string;
   };
+  if (!tokenData.access_token) {
+    throw new Error('Google OAuth token exchange did not return an access_token');
+  }
 
   const userResp = await fetchFn(GOOGLE_USERINFO_URL, {
     headers: { Authorization: `Bearer ${tokenData.access_token}` },
   });
   if (!userResp.ok) {
-    const errText = await userResp.text();
+    const errText = redactSensitiveText(await userResp.text());
     throw new Error(`Google userinfo failed (${userResp.status}): ${errText}`);
   }
-  const userInfo = (await userResp.json()) as { email?: string; email_verified?: boolean };
+  const userInfo = (await userResp.json()) as {
+    sub?: string;
+    email?: string;
+    email_verified?: boolean;
+  };
   const email = (userInfo.email ?? '').trim().toLowerCase();
   if (!email) {
     throw new Error('Google account did not return an email address');
+  }
+  if (userInfo.email_verified !== true) {
+    throw new Error('Google account email is not verified');
+  }
+
+  const userInfoSub = userInfo.sub?.trim() || undefined;
+  const idTokenSub = tokenData.id_token
+    ? validateGoogleIdTokenClaims(tokenData.id_token, params.clientId, email)
+    : undefined;
+  if (userInfoSub && idTokenSub && userInfoSub !== idTokenSub) {
+    throw new Error('Google id_token sub mismatch');
+  }
+  const sub = userInfoSub ?? idTokenSub;
+  if (!sub) {
+    throw new Error('Google account did not return a sub identifier');
   }
 
   return {
@@ -88,6 +168,7 @@ export async function exchangeGoogleAuthCode(params: {
     refreshToken: tokenData.refresh_token,
     expiresIn: tokenData.expires_in ?? 3600,
     email,
+    sub,
   };
 }
 
@@ -109,7 +190,7 @@ export async function refreshGoogleAccessToken(params: {
     }).toString(),
   });
   if (!resp.ok) {
-    const errText = await resp.text();
+    const errText = redactSensitiveText(await resp.text());
     throw new Error(`Google OAuth refresh failed (${resp.status}): ${errText}`);
   }
   const data = (await resp.json()) as { access_token: string; expires_in?: number };
@@ -151,7 +232,7 @@ async function listDriveFilesByQuery(
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (!resp.ok) {
-    const text = await resp.text();
+    const text = redactSensitiveText(await resp.text());
     throw new Error(`Google Drive list failed (${resp.status}): ${text}`);
   }
   const data = (await resp.json()) as { files?: DriveFileInfo[] };
@@ -203,7 +284,7 @@ export async function createDriveFolder(
     },
   );
   if (!resp.ok) {
-    const text = await resp.text();
+    const text = redactSensitiveText(await resp.text());
     throw new Error(`Google Drive create folder failed (${resp.status}): ${text}`);
   }
   return (await resp.json()) as DriveFileInfo;
@@ -232,7 +313,7 @@ export async function createDriveSpreadsheet(
     },
   );
   if (!resp.ok) {
-    const text = await resp.text();
+    const text = redactSensitiveText(await resp.text());
     throw new Error(`Google Drive create spreadsheet failed (${resp.status}): ${text}`);
   }
   return (await resp.json()) as DriveFileInfo;
@@ -245,7 +326,7 @@ export async function getDriveFileMetadata(
 ): Promise<DriveFileInfo> {
   const fetchFn = fetchImpl ?? fetch;
   const query = new URLSearchParams({
-    fields: 'id,name,mimeType,parents,modifiedTime,webViewLink',
+    fields: 'id,name,mimeType,parents,modifiedTime,webViewLink,trashed,capabilities(canEdit)',
   });
   const resp = await fetchFn(
     `${GOOGLE_DRIVE_FILES_URL}/${encodeURIComponent(fileId)}?${query.toString()}`,
@@ -254,7 +335,7 @@ export async function getDriveFileMetadata(
     },
   );
   if (!resp.ok) {
-    const text = await resp.text();
+    const text = redactSensitiveText(await resp.text());
     throw new Error(`Google Drive metadata failed (${resp.status}): ${text}`);
   }
   return (await resp.json()) as DriveFileInfo;

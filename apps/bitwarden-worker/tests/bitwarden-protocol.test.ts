@@ -10,6 +10,7 @@ import {
   MemoryKVStore,
   createBitwardenApp,
 } from '../src/index.js';
+import { encryptAtRest } from '../src/security/crypto.js';
 import type { BitwardenWorkerEnv } from '../src/types.js';
 
 function createHarness(overrides: Partial<BitwardenWorkerEnv> = {}) {
@@ -375,7 +376,7 @@ describe('Bitwarden-Compatible Cloudflare Worker Protocol', () => {
 
       // 9. Verify Layer-2 encryption at rest in storage (no plaintext in Sheet cells)
       const rawCipherCell = storage.rawCiphers.get(cipher.id)!;
-      expect(rawCipherCell.startsWith('v1.gcm.')).toBe(true);
+      expect(rawCipherCell.startsWith('v2.gcm.k1.')).toBe(true);
       expect(rawCipherCell).not.toContain('2.pass_enc');
       const rawUserCell = Array.from(storage.rawUsers.values())[0]!;
       expect(rawUserCell).not.toContain(totpSecret);
@@ -420,7 +421,7 @@ describe('Bitwarden-Compatible Cloudflare Worker Protocol', () => {
     }
   });
 
-  it('GoogleSheetsBitwardenAdapter encrypts rows at rest, uses RAW writes, and sorts deleteDimension descending', async () => {
+  it('GoogleSheetsBitwardenAdapter encrypts rows at rest, uses RAW writes, and tombstones deletes in place without deleteDimension', async () => {
     const keyPair = await crypto.subtle.generateKey(
       {
         name: 'RSASSA-PKCS1-v1_5',
@@ -433,6 +434,42 @@ describe('Bitwarden-Compatible Cloudflare Worker Protocol', () => {
     );
     const pkcs8 = new Uint8Array(await crypto.subtle.exportKey('pkcs8', keyPair.privateKey));
     const pem = `-----BEGIN PRIVATE KEY-----\n${bytesToBase64(pkcs8)}\n-----END PRIVATE KEY-----`;
+
+    const serverEncKey = bytesToBase64(randomBytes(32));
+    const makeMockCipherRow = async (id: string) => {
+      const record = {
+        id,
+        userId: 'u-1',
+        type: 1,
+        folderId: null,
+        organizationId: null,
+        name: '2.mock',
+        notes: null,
+        fields: null,
+        login: null,
+        secureNote: null,
+        card: null,
+        identity: null,
+        favorite: false,
+        reprompt: 0,
+        passwordHistory: null,
+        creationDate: '2026-12-14T00:00:00Z',
+        revisionDate: '2026-12-14T00:00:00Z',
+        deletedDate: null,
+      };
+      const enc = await encryptAtRest(
+        serverEncKey,
+        JSON.stringify(record),
+        `hugo-bw:sheet:cipher:v1:${id}`,
+        'sheet',
+      );
+      return [id, '2026-12-14T00:00:00Z', '', enc];
+    };
+    const encryptedMockRows = await Promise.all([
+      makeMockCipherRow('c-1'),
+      makeMockCipherRow('c-2'),
+      makeMockCipherRow('c-3'),
+    ]);
 
     const calls: Array<{ url: string; method: string; body?: string }> = [];
     const mockFetch: typeof fetch = async (input, init) => {
@@ -463,11 +500,7 @@ describe('Bitwarden-Compatible Cloudflare Worker Protocol', () => {
       if (url.includes('BW_Ciphers!A2%3AD')) {
         return new Response(
           JSON.stringify({
-            values: [
-              ['c-1', '2026-12-14T00:00:00Z', '', JSON.stringify({ id: 'c-1', userId: 'u-1' })],
-              ['c-2', '2026-12-14T00:00:00Z', '', JSON.stringify({ id: 'c-2', userId: 'u-1' })],
-              ['c-3', '2026-12-14T00:00:00Z', '', JSON.stringify({ id: 'c-3', userId: 'u-1' })],
-            ],
+            values: encryptedMockRows,
           }),
           { status: 200 },
         );
@@ -489,7 +522,7 @@ describe('Bitwarden-Compatible Cloudflare Worker Protocol', () => {
       privateKeyPem: pem,
       spreadsheetId: 'sheet-bw-1',
       kv: new MemoryKVStore(),
-      serverEncKey: bytesToBase64(randomBytes(32)),
+      serverEncKey,
       fetchImpl: mockFetch,
     });
 
@@ -521,20 +554,28 @@ describe('Bitwarden-Compatible Cloudflare Worker Protocol', () => {
       (c) => c.url.includes('BW_Ciphers') && c.url.includes(':append'),
     );
     expect(appendCall?.url).toContain('valueInputOption=RAW');
-    expect(appendCall?.body).toContain('v1.gcm.');
+    expect(appendCall?.body).toContain('v2.gcm.k1.');
     expect(appendCall?.body).not.toContain('2.secret');
 
-    // Delete rows c-1 (rowIndex 1) and c-3 (rowIndex 3) -> must request 3 before 1
+    // Delete rows c-1 (sheet row 2) and c-3 (sheet row 4) -> must tombstone in-place via /values:batchUpdate with zero deleteDimension calls
     await adapter.deleteCiphers('u-1', ['c-1', 'c-3']);
-    const delCall = calls.find(
+    const delDimCall = calls.find(
       (c) => c.url.includes(':batchUpdate') && c.body?.includes('deleteDimension'),
     );
-    expect(delCall).toBeTruthy();
-    const parsedDel = JSON.parse(delCall!.body!) as {
-      requests: Array<{ deleteDimension: { range: { startIndex: number } } }>;
+    expect(delDimCall).toBeUndefined();
+    const tombstoneCall = calls.find(
+      (c) => c.url.includes('/values:batchUpdate') && c.body?.includes('__DELETED__'),
+    );
+    expect(tombstoneCall).toBeTruthy();
+    expect(tombstoneCall?.url).not.toContain('append');
+    const parsedDel = JSON.parse(tombstoneCall!.body!) as {
+      valueInputOption: string;
+      data: Array<{ range: string; values: string[][] }>;
     };
-    expect(parsedDel.requests.map((r) => r.deleteDimension.range.startIndex)).toEqual([
-      3, 1,
+    expect(parsedDel.valueInputOption).toBe('RAW');
+    expect(parsedDel.data).toEqual([
+      { range: 'BW_Ciphers!A2:D2', values: [['__DELETED__', '', '', '']] },
+      { range: 'BW_Ciphers!A4:D4', values: [['__DELETED__', '', '', '']] },
     ]);
   });
 

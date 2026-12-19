@@ -77,6 +77,7 @@ function createMockGoogleFetch(state: FakeDriveState): typeof fetch {
       const who = (authHeader ?? '').replace('Bearer at_', '');
       return new Response(
         JSON.stringify({
+          sub: `google-sub-${who}`,
           email: `${who}@gmail.com`,
           email_verified: true,
         }),
@@ -238,6 +239,30 @@ function createMockGoogleFetch(state: FakeDriveState): typeof fetch {
         return new Response('{}', { status: 200 });
       }
 
+      if (url.includes('/values:batchUpdate')) {
+        const body = JSON.parse(bodyStr) as {
+          data: Array<{ range: string; values: string[][] }>;
+        };
+        for (const entry of body.data) {
+          const [tabName, cellRange] = entry.range.split('!');
+          const tab = sheet.tabs.get(tabName!) ?? {
+            sheetId: sheetTabIdSeq++,
+            rows: [],
+          };
+          sheet.tabs.set(tabName!, tab);
+          const m = cellRange?.match(/([A-Z]+)(\d+)/);
+          const colLetter = m?.[1] ?? 'A';
+          const rowIdx = m ? Number(m[2]) - 1 : 0;
+          const colIdx = colLetter.charCodeAt(0) - 'A'.charCodeAt(0);
+          while (tab.rows.length <= rowIdx) tab.rows.push([]);
+          for (let offset = 0; offset < entry.values[0]!.length; offset++) {
+            while (tab.rows[rowIdx]!.length <= colIdx + offset) tab.rows[rowIdx]!.push('');
+            tab.rows[rowIdx]![colIdx + offset] = entry.values[0]![offset]!;
+          }
+        }
+        return new Response('{}', { status: 200 });
+      }
+
       if (subPath.startsWith('values/')) {
         const rangeEnc = subPath.replace(/^values\//, '').replace(/:append$/, '');
         const range = decodeURIComponent(rangeEnc);
@@ -281,10 +306,32 @@ function createMockGoogleFetch(state: FakeDriveState): typeof fetch {
   };
 }
 
-function extractCookieValue(setCookieHeader: string | null, name: string): string {
-  if (!setCookieHeader) return '';
-  const match = setCookieHeader.match(new RegExp(`${name}=([^;]+)`));
-  return match ? `${name}=${match[1]}` : '';
+function extractCookieValue(headers: Headers, name: string): string {
+  const list =
+    typeof headers.getSetCookie === 'function'
+      ? headers.getSetCookie()
+      : (headers.get('Set-Cookie') ?? '').split(/,(?=\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+=)/);
+  for (const header of list) {
+    const match = header.match(new RegExp(`(?:^|\\s)${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}=([^;]+)`));
+    if (match?.[1]) {
+      return `${name}=${match[1]}`;
+    }
+  }
+  return '';
+}
+
+interface PortalAuthCtx {
+  cookie: string;
+  csrfToken: string;
+}
+
+async function fetchPortalCsrf(
+  reqFn: (path: string, init?: RequestInit) => Promise<Response>,
+  cookie: string,
+): Promise<string> {
+  const res = await reqFn('/portal/api/me', { headers: { Cookie: cookie } });
+  const json = (await res.json()) as { csrfToken?: string };
+  return json.csrfToken ?? '';
 }
 
 describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
@@ -329,7 +376,7 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
       return app.request(`https://bw.hugo.test${path}`, { ...init, headers }, env);
     };
 
-    // 0. Root "/" serves the English-default bilingual Web Portal HTML (EN + VI)
+    // 0. Root "/" serves the English-default bilingual Web Portal HTML (EN + VI) with externalized assets
     const home = await req('/');
     expect(home.status).toBe(200);
     const homeHtml = await home.text();
@@ -338,14 +385,20 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     expect(homeHtml).toContain('Hugo Password Manager — BYO Google Sheet Vault');
     expect(homeHtml).toContain('id="langViBtn"');
     expect(homeHtml).toContain('id="langEnBtn"');
-    expect(homeHtml).toContain('hugo_portal_lang');
+    expect(homeHtml).toContain('/portal/assets/portal.css');
+    expect(homeHtml).toContain('/portal/assets/portal.js');
     expect(homeHtml).toContain('Sign in with Your Own Google OAuth');
-    expect(homeHtml).toContain('Đăng nhập bằng Google OAuth của riêng bạn');
     expect(homeHtml).toContain('id="regCodeText"');
     expect(homeHtml).toContain('id="regenRegCodeBtn"');
     expect(homeHtml).toContain('https://bitwarden.com/download/');
     expect(homeHtml).toContain('https://github.com/bitwarden/clients/releases');
     expect(homeHtml).toContain('https://github.com/bitwarden/clients');
+
+    const jsRes = await req('/portal/assets/portal.js');
+    expect(jsRes.status).toBe(200);
+    const jsText = await jsRes.text();
+    expect(jsText).toContain('hugo_portal_lang');
+    expect(jsText).toContain('Đăng nhập bằng Google OAuth của riêng bạn');
 
     // Unconnected user cannot register yet
     const unconnectedReg = await req(
@@ -361,27 +414,37 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     expect(unconnectedErr.message).toContain('connect your Google Sheet first');
 
     // Helper: OAuth login on Web Portal for a given user ("alice" or "bob")
-    async function portalLogin(who: string): Promise<string> {
+    async function portalLogin(who: string): Promise<PortalAuthCtx> {
       const start = await req('/portal/auth/google');
       expect(start.status).toBe(302);
       const loc = new URL(start.headers.get('Location')!);
       const state = loc.searchParams.get('state')!;
       expect(state).toBeTruthy();
+      const bindCookie = extractCookieValue(start.headers, '__Host-hugo_oauth_bind');
+      expect(bindCookie).toBeTruthy();
 
       const cb = await req(
         `/portal/auth/google/callback?code=${encodeURIComponent(who)}&state=${encodeURIComponent(state)}`,
+        { headers: { Cookie: bindCookie } },
       );
       expect(cb.status).toBe(302);
-      const cookie = extractCookieValue(cb.headers.get('Set-Cookie'), 'hugo_portal_sid');
+      const cookie = extractCookieValue(cb.headers, '__Host-hugo_portal_sid');
       expect(cookie).toBeTruthy();
-      return cookie;
+      const csrfToken = await fetchPortalCsrf(req, cookie);
+      expect(csrfToken).toBeTruthy();
+      return { cookie, csrfToken };
     }
 
     // 1. Alice logs in via Google OAuth & creates her own Folder + Sheet
-    const aliceCookie = await portalLogin('alice');
+    const { cookie: aliceCookie, csrfToken: aliceCsrf } = await portalLogin('alice');
     const aliceCreate = await req('/portal/api/drive/create-vault', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://bw.hugo.test',
+        'X-Portal-CSRF': aliceCsrf,
+        Cookie: aliceCookie,
+      },
       body: JSON.stringify({
         folderName: 'Alice_Vault_Folder',
         sheetName: 'Alice_Passwords',
@@ -409,10 +472,15 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     expect(aliceMeParsed.registration.code).toBe(aliceBind.registration.code);
 
     // 2. Bob logs in via Google OAuth & selects his existing Sheet inside ExistingFolder
-    const bobCookie = await portalLogin('bob');
+    const { cookie: bobCookie, csrfToken: bobCsrf } = await portalLogin('bob');
     const bobSelect = await req('/portal/api/drive/select-sheet', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: bobCookie },
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://bw.hugo.test',
+        'X-Portal-CSRF': bobCsrf,
+        Cookie: bobCookie,
+      },
       body: JSON.stringify({ spreadsheetId: 'sht_bob_existing' }),
     });
     expect(bobSelect.status).toBe(200);
@@ -475,7 +543,11 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     // Regenerate registration code invalidates previous code and issues a new working one
     const regenRes = await req('/portal/api/registration-code', {
       method: 'POST',
-      headers: { Cookie: aliceCookie },
+      headers: {
+        Origin: 'https://bw.hugo.test',
+        'X-Portal-CSRF': aliceCsrf,
+        Cookie: aliceCookie,
+      },
     });
     expect(regenRes.status).toBe(200);
     const regenJson = (await regenRes.json()) as {
@@ -567,7 +639,11 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     });
     const aliceRegenAfter = await req('/portal/api/registration-code', {
       method: 'POST',
-      headers: { Cookie: aliceCookie },
+      headers: {
+        Origin: 'https://bw.hugo.test',
+        'X-Portal-CSRF': aliceCsrf,
+        Cookie: aliceCookie,
+      },
     });
     expect(aliceRegenAfter.status).toBe(409);
 
@@ -690,7 +766,13 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     // 7. Alice disconnects her Google Sheet -> her binding & token removed, Bob unaffected
     const disc = await req('/portal/api/disconnect', {
       method: 'POST',
-      headers: { Cookie: aliceCookie },
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://bw.hugo.test',
+        'X-Portal-CSRF': aliceCsrf,
+        Cookie: aliceCookie,
+      },
+      body: JSON.stringify({ confirm: true }),
     });
     expect(disc.status).toBe(200);
     expect(driveState.revokedTokens).toContain('rt_alice');
@@ -757,7 +839,10 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     // Reject invalid BYO OAuth input
     const badStart = await req('/portal/auth/google/start', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://pass.idma.dev',
+      },
       body: JSON.stringify({ clientId: 'short', clientSecret: '123' }),
     });
     expect(badStart.status).toBe(400);
@@ -765,7 +850,10 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     // 2. Alice submits her own Google OAuth Client ID & Secret
     const startRes = await req('/portal/auth/google/start', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://pass.idma.dev',
+      },
       body: JSON.stringify({
         clientId: 'alice-own.apps.googleusercontent.com',
         clientSecret: 'GOCSPX-alice-own-secret',
@@ -779,19 +867,27 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
       'https://pass.idma.dev/portal/auth/google/callback',
     );
     const state = parsedAuth.searchParams.get('state')!;
+    const bindCookie = extractCookieValue(startRes.headers, '__Host-hugo_oauth_bind');
 
     // 3. Follow callback -> creates Portal session cookie
     const cbRes = await req(
       `/portal/auth/google/callback?code=alice&state=${encodeURIComponent(state)}`,
+      { headers: { Cookie: bindCookie } },
     );
     expect(cbRes.status).toBe(302);
-    const cookie = extractCookieValue(cbRes.headers.get('Set-Cookie'), 'hugo_portal_sid');
+    const cookie = extractCookieValue(cbRes.headers, '__Host-hugo_portal_sid');
     expect(cookie).toBeTruthy();
+    const csrfToken = await fetchPortalCsrf(req, cookie);
 
     // 4. Alice creates her vault Sheet using her own OAuth client
     const createVaultRes = await req('/portal/api/drive/create-vault', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://pass.idma.dev',
+        'X-Portal-CSRF': csrfToken,
+        Cookie: cookie,
+      },
       body: JSON.stringify({
         folderName: 'Alice_Own_OAuth',
         sheetName: 'Alice_Sheet',
@@ -891,7 +987,13 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     // 7. Disconnect removes binding & wipes encrypted client secret / refresh token
     const disc = await req('/portal/api/disconnect', {
       method: 'POST',
-      headers: { Cookie: cookie },
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://pass.idma.dev',
+        'X-Portal-CSRF': csrfToken,
+        Cookie: cookie,
+      },
+      body: JSON.stringify({ confirm: true }),
     });
     expect(disc.status).toBe(200);
     expect(await kv.get('bw:binding:email:alice@gmail.com')).toBeNull();
@@ -916,7 +1018,10 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
 
       const startRes = await req('/portal/auth/google/start', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://pass.idma.dev',
+        },
         body: JSON.stringify({
           clientId: 'err-test.apps.googleusercontent.com',
           clientSecret: 'GOCSPX-err-test-secret',
@@ -924,11 +1029,14 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
       });
       const { authUrl } = (await startRes.json()) as { authUrl: string };
       const state = new URL(authUrl).searchParams.get('state')!;
+      const bindCookie = extractCookieValue(startRes.headers, '__Host-hugo_oauth_bind');
       const cbRes = await req(
         `/portal/auth/google/callback?code=alice&state=${encodeURIComponent(state)}`,
+        { headers: { Cookie: bindCookie } },
       );
-      const cookie = extractCookieValue(cbRes.headers.get('Set-Cookie'), 'hugo_portal_sid');
-      return { req, cookie };
+      const cookie = extractCookieValue(cbRes.headers, '__Host-hugo_portal_sid');
+      const csrfToken = await fetchPortalCsrf(req, cookie);
+      return { req, cookie, csrfToken };
     };
 
     // Case 1: Google Sheets API disabled during POST /portal/api/drive/create-vault
@@ -961,10 +1069,15 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
         }
         return baseFetch(input, init);
       };
-      const { req, cookie } = await setupPortalSession(sheetsDisabledFetch);
+      const { req, cookie, csrfToken } = await setupPortalSession(sheetsDisabledFetch);
       const res = await req('/portal/api/drive/create-vault', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://pass.idma.dev',
+          'X-Portal-CSRF': csrfToken,
+          Cookie: cookie,
+        },
         body: JSON.stringify({ folderName: 'VaultFolder', sheetName: 'VaultSheet' }),
       });
       expect(res.status).toBe(400);
@@ -1074,7 +1187,10 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
 
     const startRes = await req('/portal/auth/google/start', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://pass.idma.dev',
+      },
       body: JSON.stringify({
         clientId: 'strict-test.apps.googleusercontent.com',
         clientSecret: 'GOCSPX-strict-test-secret',
@@ -1082,14 +1198,22 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     });
     const { authUrl } = (await startRes.json()) as { authUrl: string };
     const state = new URL(authUrl).searchParams.get('state')!;
+    const bindCookie = extractCookieValue(startRes.headers, '__Host-hugo_oauth_bind');
     const cbRes = await req(
       `/portal/auth/google/callback?code=alice&state=${encodeURIComponent(state)}`,
+      { headers: { Cookie: bindCookie } },
     );
-    const cookie = extractCookieValue(cbRes.headers.get('Set-Cookie'), 'hugo_portal_sid');
+    const cookie = extractCookieValue(cbRes.headers, '__Host-hugo_portal_sid');
+    const csrfToken = await fetchPortalCsrf(req, cookie);
 
     const createRes = await req('/portal/api/drive/create-vault', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://pass.idma.dev',
+        'X-Portal-CSRF': csrfToken,
+        Cookie: cookie,
+      },
       body: JSON.stringify({ folderName: 'SheetWarden_Vault', sheetName: 'SheetWarden_Vault' }),
     });
     expect(createRes.status).toBe(200);
@@ -1143,20 +1267,29 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
       return app.request(`https://pass.idma.dev${path}`, { ...init, headers }, env);
     };
 
-    async function portalLogin(who: string): Promise<string> {
+    async function portalLogin(who: string): Promise<PortalAuthCtx> {
       const start = await req('/portal/auth/google');
       const state = new URL(start.headers.get('Location')!).searchParams.get('state')!;
+      const bindCookie = extractCookieValue(start.headers, '__Host-hugo_oauth_bind');
       const cb = await req(
         `/portal/auth/google/callback?code=${encodeURIComponent(who)}&state=${encodeURIComponent(state)}`,
+        { headers: { Cookie: bindCookie } },
       );
-      return extractCookieValue(cb.headers.get('Set-Cookie'), 'hugo_portal_sid');
+      const cookie = extractCookieValue(cb.headers, '__Host-hugo_portal_sid');
+      const csrfToken = await fetchPortalCsrf(req, cookie);
+      return { cookie, csrfToken };
     }
 
     // 1. Alice connects Drive and receives a 1-time registration code
-    const aliceCookie = await portalLogin('alice');
+    const { cookie: aliceCookie, csrfToken: aliceCsrf } = await portalLogin('alice');
     const createRes = await req('/portal/api/drive/create-vault', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://pass.idma.dev',
+        'X-Portal-CSRF': aliceCsrf,
+        Cookie: aliceCookie,
+      },
       body: JSON.stringify({ folderName: 'Alice_Hint_Vault', sheetName: 'Alice_Hint_Sheet' }),
     });
     expect(createRes.status).toBe(200);
@@ -1240,10 +1373,15 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     });
 
     // 5. Bob (different Google account with his own Sheet) cannot see Alice's hint
-    const bobCookie = await portalLogin('bob');
+    const { cookie: bobCookie, csrfToken: bobCsrf } = await portalLogin('bob');
     await req('/portal/api/drive/create-vault', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: bobCookie },
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://pass.idma.dev',
+        'X-Portal-CSRF': bobCsrf,
+        Cookie: bobCookie,
+      },
       body: JSON.stringify({ folderName: 'Bob_Vault', sheetName: 'Bob_Sheet' }),
     });
     const bobHintRes = await req('/portal/api/hint', { headers: { Cookie: bobCookie } });
@@ -1277,6 +1415,7 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
       SERVER_ENC_KEY: bytesToBase64(randomBytes(32)),
       STORAGE_MODE: 'byo-google-sheets',
       ENCRYPT_SHEET_AT_REST: 'true',
+      ALLOW_SAME_IP_REGISTRATION: 'true',
       GOOGLE_OAUTH_CLIENT_ID: 'mock-client-id',
       GOOGLE_OAUTH_CLIENT_SECRET: 'mock-client-secret',
     };
@@ -1290,22 +1429,32 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
       return app.request(`https://pass.idma.dev${path}`, { ...init, headers }, env);
     };
 
-    async function portalLogin(who: string, ip: string): Promise<string> {
+    async function portalLogin(who: string, ip: string): Promise<PortalAuthCtx> {
       const start = await req('/portal/auth/google', ip);
       const state = new URL(start.headers.get('Location')!).searchParams.get('state')!;
+      const bindCookie = extractCookieValue(start.headers, '__Host-hugo_oauth_bind');
       const cb = await req(
         `/portal/auth/google/callback?code=${encodeURIComponent(who)}&state=${encodeURIComponent(state)}`,
         ip,
+        { headers: { Cookie: bindCookie } },
       );
-      return extractCookieValue(cb.headers.get('Set-Cookie'), 'hugo_portal_sid');
+      const cookie = extractCookieValue(cb.headers, '__Host-hugo_portal_sid');
+      const meRes = await req('/portal/api/me', ip, { headers: { Cookie: cookie } });
+      const meJson = (await meRes.json()) as { csrfToken?: string };
+      return { cookie, csrfToken: meJson.csrfToken ?? '' };
     }
 
     // 1. Alice connects her Sheet from IP 203.0.113.55
     const aliceIp = '203.0.113.55';
-    const aliceCookie = await portalLogin('alice', aliceIp);
+    const { cookie: aliceCookie, csrfToken: aliceCsrf } = await portalLogin('alice', aliceIp);
     const aliceCreate = await req('/portal/api/drive/create-vault', aliceIp, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://pass.idma.dev',
+        'X-Portal-CSRF': aliceCsrf,
+        Cookie: aliceCookie,
+      },
       body: JSON.stringify({ folderName: 'Alice_Vault', sheetName: 'Alice_Sheet' }),
     });
     expect(aliceCreate.status).toBe(200);
@@ -1334,7 +1483,7 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
       }),
     });
     expect(attackerFinish.status).toBe(400);
-    expect(await attackerFinish.text()).toContain('different network');
+    expect(await attackerFinish.text()).toContain('8-character code');
 
     // 3. Alice registers from the SAME IP 203.0.113.55 with her real Name & Hint (no code needed!)
     const aliceVerify = await req('/identity/accounts/register/send-verification-email', aliceIp, {
@@ -1400,10 +1549,15 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     const realNow = Date.now;
     Date.now = () => baseTime;
     try {
-      const bobCookie = await portalLogin('bob', bobIp);
+      const { cookie: bobCookie, csrfToken: bobCsrf } = await portalLogin('bob', bobIp);
       const bobCreate = await req('/portal/api/drive/create-vault', bobIp, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Cookie: bobCookie },
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://pass.idma.dev',
+          'X-Portal-CSRF': bobCsrf,
+          Cookie: bobCookie,
+        },
         body: JSON.stringify({ folderName: 'Bob_Vault', sheetName: 'Bob_Sheet' }),
       });
       expect(bobCreate.status).toBe(200);
@@ -1434,6 +1588,7 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
       SERVER_ENC_KEY: bytesToBase64(randomBytes(32)),
       STORAGE_MODE: 'byo-google-sheets',
       ENCRYPT_SHEET_AT_REST: 'true',
+      ALLOW_SAME_IP_REGISTRATION: 'true',
       GOOGLE_OAUTH_CLIENT_ID: 'mock-client-id',
       GOOGLE_OAUTH_CLIENT_SECRET: 'mock-client-secret',
     };
@@ -1447,14 +1602,19 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
       return app.request(`https://pass.idma.dev${path}`, { ...init, headers }, env);
     };
 
-    async function portalLogin(who: string, ip: string): Promise<string> {
+    async function portalLogin(who: string, ip: string): Promise<PortalAuthCtx> {
       const start = await req('/portal/auth/google', ip);
       const state = new URL(start.headers.get('Location')!).searchParams.get('state')!;
+      const bindCookie = extractCookieValue(start.headers, '__Host-hugo_oauth_bind');
       const cb = await req(
         `/portal/auth/google/callback?code=${encodeURIComponent(who)}&state=${encodeURIComponent(state)}`,
         ip,
+        { headers: { Cookie: bindCookie } },
       );
-      return extractCookieValue(cb.headers.get('Set-Cookie'), 'hugo_portal_sid');
+      const cookie = extractCookieValue(cb.headers, '__Host-hugo_portal_sid');
+      const meRes = await req('/portal/api/me', ip, { headers: { Cookie: cookie } });
+      const meJson = (await meRes.json()) as { csrfToken?: string };
+      return { cookie, csrfToken: meJson.csrfToken ?? '' };
     }
 
     // Check updated /api/config metadata
@@ -1471,10 +1631,15 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
 
     // 1. Alice connects Sheet from macOS browser IPv6 address (same /64 prefix)
     const aliceMacIpv6 = '2402:800:61c4:12ab:1111:2222:3333:4444';
-    const aliceCookie = await portalLogin('alice', aliceMacIpv6);
+    const { cookie: aliceCookie, csrfToken: aliceCsrf } = await portalLogin('alice', aliceMacIpv6);
     const aliceCreate = await req('/portal/api/drive/create-vault', aliceMacIpv6, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://pass.idma.dev',
+        'X-Portal-CSRF': aliceCsrf,
+        Cookie: aliceCookie,
+      },
       body: JSON.stringify({ folderName: 'Alice_2026', sheetName: 'Alice_2026_Sheet' }),
     });
     expect(aliceCreate.status).toBe(200);
@@ -1677,10 +1842,15 @@ describe('BYO Google Sheets Multi-User Portal & Isolation', () => {
     // 6. Different IPv6 /64 network using 8-char Portal code in Step 1 Name (omitted in Step 2)
     const bobHostIpv6 = '2402:800:61c4:12ab::1';
     const bobRemoteIpv6 = '2402:800:9999:ffff::2';
-    const bobCookie = await portalLogin('bob', bobHostIpv6);
+    const { cookie: bobCookie, csrfToken: bobCsrf } = await portalLogin('bob', bobHostIpv6);
     const bobCreate = await req('/portal/api/drive/create-vault', bobHostIpv6, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: bobCookie },
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://pass.idma.dev',
+        'X-Portal-CSRF': bobCsrf,
+        Cookie: bobCookie,
+      },
       body: JSON.stringify({ folderName: 'Bob_2026', sheetName: 'Bob_2026_Sheet' }),
     });
     expect(bobCreate.status).toBe(200);

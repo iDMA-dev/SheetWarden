@@ -14,8 +14,29 @@ interface FakeRow {
   expires_at: number | null;
 }
 
+interface FakeRateRow {
+  k: string;
+  count: number;
+  reset_at: number;
+}
+
+interface FakeAuditRow {
+  id: number;
+  ts: string;
+  event: string;
+  subject_hash: string;
+  device_id: string;
+  ip_hash: string;
+  status: string;
+  detail: string | null;
+  prev_hash: string;
+  entry_hash: string;
+}
+
 class FakeD1Database implements D1DatabaseLike {
   public readonly rows = new Map<string, FakeRow>();
+  public readonly rateLimits = new Map<string, FakeRateRow>();
+  public readonly auditLogs: FakeAuditRow[] = [];
 
   prepare(query: string): D1PreparedStatementLike {
     const db = this;
@@ -37,6 +58,50 @@ class FakeD1Database implements D1DatabaseLike {
           const row = db.rows.get(key);
           return {
             results: row ? ([{ v: row.v, expires_at: row.expires_at }] as T[]) : [],
+          };
+        }
+        if (q.startsWith('DELETE FROM kv_store WHERE k = ?1 AND (expires_at IS NULL OR expires_at > ?2) RETURNING v')) {
+          const key = String(bound[0]);
+          const now = Number(bound[1]);
+          const row = db.rows.get(key);
+          if (!row || (row.expires_at !== null && row.expires_at <= now)) {
+            return { results: [] };
+          }
+          db.rows.delete(key);
+          return { results: [{ v: row.v }] as T[] };
+        }
+        if (q.startsWith('INSERT INTO rate_limits')) {
+          const k = String(bound[0]);
+          const nextResetAt = Number(bound[1]);
+          const nowMs = Number(bound[2]);
+          const existing = db.rateLimits.get(k);
+          let next: FakeRateRow;
+          if (!existing || existing.reset_at <= nowMs) {
+            next = { k, count: 1, reset_at: nextResetAt };
+          } else {
+            next = { k, count: existing.count + 1, reset_at: existing.reset_at };
+          }
+          db.rateLimits.set(k, next);
+          return {
+            results: [{ count: next.count, reset_at: next.reset_at }] as T[],
+          };
+        }
+        if (q.startsWith('SELECT count, reset_at FROM rate_limits WHERE k =')) {
+          const row = db.rateLimits.get(String(bound[0]));
+          return {
+            results: row ? ([{ count: row.count, reset_at: row.reset_at }] as T[]) : [],
+          };
+        }
+        if (q.startsWith('SELECT entry_hash FROM security_audit_logs')) {
+          const last = db.auditLogs[db.auditLogs.length - 1];
+          return {
+            results: last ? ([{ entry_hash: last.entry_hash }] as T[]) : [],
+          };
+        }
+        if (q.startsWith('SELECT id, ts, event')) {
+          const limit = Number(bound[0]);
+          return {
+            results: [...db.auditLogs].reverse().slice(0, limit) as T[],
           };
         }
         if (q.startsWith('SELECT k FROM kv_store WHERE k LIKE')) {
@@ -68,7 +133,20 @@ class FakeD1Database implements D1DatabaseLike {
       async run() {
         const q = query.trim();
         if (q.startsWith('CREATE TABLE') || q.startsWith('CREATE INDEX')) {
-          return { success: true };
+          return { success: true, meta: { changes: 0 } };
+        }
+        if (q.includes('ON CONFLICT(k) DO UPDATE') && q.includes('WHERE kv_store.expires_at IS NOT NULL')) {
+          const k = String(bound[0]);
+          const v = String(bound[1]);
+          const expires_at =
+            bound[2] === null || bound[2] === undefined ? null : Number(bound[2]);
+          const now = Number(bound[3]);
+          const existing = db.rows.get(k);
+          if (!existing || (existing.expires_at !== null && existing.expires_at <= now)) {
+            db.rows.set(k, { k, v, expires_at });
+            return { success: true, meta: { changes: 1 } };
+          }
+          return { success: true, meta: { changes: 0 } };
         }
         if (q.startsWith('INSERT INTO kv_store')) {
           const k = String(bound[0]);
@@ -76,20 +154,85 @@ class FakeD1Database implements D1DatabaseLike {
           const expires_at =
             bound[2] === null || bound[2] === undefined ? null : Number(bound[2]);
           db.rows.set(k, { k, v, expires_at });
-          return { success: true };
+          return { success: true, meta: { changes: 1 } };
+        }
+        if (q.startsWith('UPDATE kv_store SET v = ?1')) {
+          const nextV = String(bound[0]);
+          const expires_at =
+            bound[1] === null || bound[1] === undefined ? null : Number(bound[1]);
+          const k = String(bound[2]);
+          const expectedV = String(bound[3]);
+          const now = Number(bound[4]);
+          const existing = db.rows.get(k);
+          if (
+            !existing ||
+            existing.v !== expectedV ||
+            (existing.expires_at !== null && existing.expires_at <= now)
+          ) {
+            return { success: true, meta: { changes: 0 } };
+          }
+          db.rows.set(k, { k, v: nextV, expires_at });
+          return { success: true, meta: { changes: 1 } };
+        }
+        if (q.startsWith('DELETE FROM kv_store WHERE k = ?1 AND v = ?2')) {
+          const k = String(bound[0]);
+          const expectedV = String(bound[1]);
+          const now = Number(bound[2]);
+          const existing = db.rows.get(k);
+          if (
+            !existing ||
+            existing.v !== expectedV ||
+            (existing.expires_at !== null && existing.expires_at <= now)
+          ) {
+            return { success: true, meta: { changes: 0 } };
+          }
+          db.rows.delete(k);
+          return { success: true, meta: { changes: 1 } };
         }
         if (q.startsWith('DELETE FROM kv_store WHERE k =')) {
-          db.rows.delete(String(bound[0]));
-          return { success: true };
+          const existed = db.rows.delete(String(bound[0]));
+          return { success: true, meta: { changes: existed ? 1 : 0 } };
         }
         if (q.startsWith('DELETE FROM kv_store WHERE expires_at IS NOT NULL')) {
           const now = Number(bound[0]);
+          let changes = 0;
           for (const [k, row] of db.rows.entries()) {
             if (row.expires_at !== null && row.expires_at <= now) {
               db.rows.delete(k);
+              changes += 1;
             }
           }
-          return { success: true };
+          return { success: true, meta: { changes } };
+        }
+        if (q.startsWith('DELETE FROM rate_limits WHERE k =')) {
+          const existed = db.rateLimits.delete(String(bound[0]));
+          return { success: true, meta: { changes: existed ? 1 : 0 } };
+        }
+        if (q.startsWith('DELETE FROM rate_limits WHERE reset_at <=')) {
+          const now = Number(bound[0]);
+          let changes = 0;
+          for (const [k, row] of db.rateLimits.entries()) {
+            if (row.reset_at <= now) {
+              db.rateLimits.delete(k);
+              changes += 1;
+            }
+          }
+          return { success: true, meta: { changes } };
+        }
+        if (q.startsWith('INSERT INTO security_audit_logs')) {
+          db.auditLogs.push({
+            id: db.auditLogs.length + 1,
+            ts: String(bound[0]),
+            event: String(bound[1]),
+            subject_hash: String(bound[2]),
+            device_id: String(bound[3]),
+            ip_hash: String(bound[4]),
+            status: String(bound[5]),
+            detail: bound[6] === null ? null : String(bound[6]),
+            prev_hash: String(bound[7]),
+            entry_hash: String(bound[8]),
+          });
+          return { success: true, meta: { changes: 1 } };
         }
         throw new Error(`Unsupported FakeD1 SQL: ${q}`);
       },
@@ -100,7 +243,7 @@ class FakeD1Database implements D1DatabaseLike {
 }
 
 describe('Cloudflare D1 (D1KVStore) State Store', () => {
-  it('supports put, get, TTL expiration, prefix listing with LIKE escaping, delete, and pruneExpired', async () => {
+  it('supports put, get, TTL expiration, prefix listing with LIKE escaping, delete, atomic CAS/consumeOnce/putIfAbsent, rate_limits, audit chain, and pruneExpired', async () => {
     const db = new FakeD1Database();
     const store = new D1KVStore(db);
 
@@ -116,6 +259,47 @@ describe('Cloudflare D1 (D1KVStore) State Store', () => {
     expect((await store.list({ prefix: 'bw:other:100%_' })).keys).toEqual([
       { name: 'bw:other:100%_test' },
     ]);
+
+    // Atomic putIfAbsent
+    expect(await store.putIfAbsent('bw:once:k1', 'v1', { expirationTtl: 60 })).toBe(true);
+    expect(await store.putIfAbsent('bw:once:k1', 'v2', { expirationTtl: 60 })).toBe(false);
+    expect(await store.get('bw:once:k1')).toBe('v1');
+
+    // Atomic compareAndSwap
+    expect(await store.compareAndSwap('bw:once:k1', 'wrong', 'v2')).toBe(false);
+    expect(await store.compareAndSwap('bw:once:k1', 'v1', 'v2')).toBe(true);
+    expect(await store.get('bw:once:k1')).toBe('v2');
+
+    // Atomic consumeOnce
+    expect(await store.consumeOnce('bw:once:k1')).toBe('v2');
+    expect(await store.consumeOnce('bw:once:k1')).toBeNull();
+
+    // Atomic rate limits
+    const r1 = await store.incrementRateLimit('bw:rl:test', 60, 1_000_000);
+    const r2 = await store.incrementRateLimit('bw:rl:test', 60, 1_001_000);
+    expect(r1.count).toBe(1);
+    expect(r2.count).toBe(2);
+
+    // Hash-chained audit logs
+    await store.appendAuditChain({
+      timestamp: '2026-12-17T00:00:00Z',
+      event: 'LOGIN_OK',
+      subjectHash: 'usr:abc',
+      deviceId: 'dev_1',
+      ipHash: 'ip1',
+      status: 'SUCCESS',
+    });
+    await store.appendAuditChain({
+      timestamp: '2026-12-17T00:01:00Z',
+      event: 'PASSWORD_CHANGED',
+      subjectHash: 'usr:abc',
+      deviceId: 'dev_1',
+      ipHash: 'ip1',
+      status: 'SUCCESS',
+    });
+    const chain = await store.listAuditChain(10);
+    expect(chain).toHaveLength(2);
+    expect(chain[0]!.prevHash).toBe(chain[1]!.entryHash);
 
     // Expired entry
     const realNow = Date.now;
@@ -157,5 +341,6 @@ describe('Cloudflare D1 (D1KVStore) State Store', () => {
     const state = location.searchParams.get('state')!;
     expect(state).toBeTruthy();
     expect(db.rows.has(`bw:oauth:state:${state}`)).toBe(true);
+    expect(authStart.headers.get('Set-Cookie')).toContain('__Host-hugo_oauth_bind=');
   });
 });

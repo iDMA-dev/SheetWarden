@@ -346,6 +346,14 @@ export class HugoPassClient {
       throw new Error('Vault is locked');
     }
     const pull = await this.request<SyncPullResponse>('/api/v1/vault/sync', {}, true);
+    if (
+      this.vaultMeta &&
+      pull.vaultMeta.vaultRevision < this.vaultMeta.vaultRevision
+    ) {
+      throw new Error(
+        `Vault rollback detected: local revision ${this.vaultMeta.vaultRevision} > server revision ${pull.vaultMeta.vaultRevision}`,
+      );
+    }
     this.vaultMeta = pull.vaultMeta;
 
     const decrypted: DecryptedVaultItem[] = [];
@@ -540,6 +548,12 @@ export class HugoPassClient {
       );
 
       this.vaultMeta = resp.vaultMeta;
+      if (resp.accessToken) {
+        this.accessToken = resp.accessToken;
+      }
+      if (resp.refreshToken) {
+        this.refreshToken = resp.refreshToken;
+      }
       return resp;
     } finally {
       wipeBytes(currentDerived.masterEncryptionKey, newDerived.masterEncryptionKey);

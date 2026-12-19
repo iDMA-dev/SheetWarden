@@ -12,13 +12,14 @@ const FAST_KDF = { alg: 'argon2id' as const, m: 4096, t: 2, p: 1 };
 
 describe('End-to-End Zero-Knowledge Vault Flow', () => {
   it('keeps zero plaintext in storage, verifies built-in 2FA TOTP, detects tampering, and survives Master Password rotation', async () => {
-    const storage = new MemoryStorageAdapter();
+    const serverEncKey = bytesToBase64(randomBytes(32));
+    const storage = new MemoryStorageAdapter(serverEncKey);
     const kv = new MemoryKVStore();
     const env: WorkerEnv = {
       HUGO_PASS_KV: kv,
       SETUP_TOKEN: 'e2e-setup-token-999999',
       JWT_SECRET: 'e2e-jwt-secret-must-be-32-bytes-minimum',
-      SERVER_ENC_KEY: bytesToBase64(randomBytes(32)),
+      SERVER_ENC_KEY: serverEncKey,
     };
 
     const app = createApp({
@@ -100,8 +101,8 @@ describe('End-to-End Zero-Knowledge Vault Flow', () => {
 
     // 4. ZERO-KNOWLEDGE ASSERTION: Inspect raw storage (simulating leaked Google Sheet)
     const rawDump = JSON.stringify({
-      meta: storage.meta,
-      authRecord: storage.authRecord,
+      meta: storage.rawMeta,
+      authRecord: storage.rawAuthRecord,
       items: Array.from(storage.items.values()),
       auditLogs: storage.auditLogs,
     });
@@ -196,10 +197,13 @@ describe('End-to-End Zero-Knowledge Vault Flow', () => {
         afterRotationItems.find((i) => i.itemId === created2.itemId)?.payload.password,
       ).toBe('vcb_bank_secret_pin');
 
-      // 7. Tampering check: swap ciphertext between rows in storage -> client3 rejects!
+      // 7. Tampering check: swap ciphertext between rows in storage -> server checkpoint catches first, and without KV checkpoint client GCM AAD catches it!
       const raw1 = storage.items.get(created1.itemId)!;
       const raw2 = storage.items.get(created2.itemId)!;
       storage.items.set(created2.itemId, { ...raw2, ciphertext: raw1.ciphertext });
+      await expect(client3.syncPull()).rejects.toThrow(/Vault rollback detected/);
+
+      await kv.delete(`vault:checkpoint:${kit.vaultId}`);
       await expect(client3.syncPull()).rejects.toThrow(/Decryption failed/);
     } finally {
       Date.now = realDateNow;

@@ -1,12 +1,22 @@
 # Copy to `.dev.vars` for local `wrangler dev` testing (NEVER commit `.dev.vars`)
 # In production, set secrets using `npx wrangler secret put <NAME>` inside apps/bitwarden-worker
 
+# Minimum 32 bytes high-entropy secret (e.g. `openssl rand -base64 48`)
 JWT_SECRET=replace-with-random-48-byte-base64-secret
-# 32-byte base64-encoded AES-256-GCM key used to encrypt TOTP secrets, OAuth refresh tokens & Google Sheet cells at rest
+# 32-byte base64-encoded AES-256-GCM master key (HKDF-derived per purpose)
 SERVER_ENC_KEY=replace-with-32-byte-base64-key
+# Key version identifier (default: k1)
+SERVER_ENC_KEY_ID=k1
+# Optional comma-separated previous keys for seamless rotation: "k0:<base64Key>"
+# SERVER_ENC_KEY_PREVIOUS=
+
+# Local HTTP development only (NEVER set in production):
+ALLOW_INSECURE_HTTP=true
+# PUBLIC_BASE_URL=http://127.0.0.1:8787
 
 # --- Mode 1: BYO Google Sheets (Multi-User OAuth2 + Web Portal) ---
 STORAGE_MODE=byo-google-sheets
+ENCRYPT_SHEET_AT_REST=true
 GOOGLE_OAUTH_CLIENT_ID=your-oauth-client-id.apps.googleusercontent.com
 GOOGLE_OAUTH_CLIENT_SECRET=your-oauth-client-secret
 # Optional Google Picker keys (enables native Google Drive file/folder popup)
@@ -14,6 +24,10 @@ GOOGLE_PICKER_API_KEY=
 GOOGLE_APP_ID=
 # Optional comma-separated email allowlist (leave blank for anyone to use their own Google Drive)
 ALLOWED_EMAILS=
+# Optional: require 8-char registration code even on same IP (recommended "false" in production)
+ALLOW_SAME_IP_REGISTRATION=false
+# Maintenance write freeze during live key rotation (allows sync/login, returns 503 on mutations)
+MAINTENANCE_READ_ONLY=false
 
 # --- Mode 2 (Optional Legacy): Single Shared Service Account ---
 # GOOGLE_SERVICE_ACCOUNT_EMAIL=hugo-pass-bot@your-project.iam.gserviceaccount.com

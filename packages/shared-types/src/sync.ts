@@ -13,18 +13,22 @@ export const SyncPullResponseSchema = z.object({
 });
 export type SyncPullResponse = z.infer<typeof SyncPullResponseSchema>;
 
-export const PushItemMutationSchema = z.object({
-  itemId: z.string().min(1),
-  expectedVersion: z.number().int().min(0),
-  updatedAt: z.number().int(),
-  deleted: z.boolean(),
-  ciphertext: z.string().min(1),
-});
+export const PushItemMutationSchema = z
+  .object({
+    itemId: z.string().min(1).max(128),
+    expectedVersion: z.number().int().min(0).max(1_000_000_000),
+    updatedAt: z.number().int().min(0),
+    deleted: z.boolean(),
+    ciphertext: z.string().min(1).max(524288),
+  })
+  .strict();
 export type PushItemMutation = z.infer<typeof PushItemMutationSchema>;
 
-export const SyncPushRequestSchema = z.object({
-  mutations: z.array(PushItemMutationSchema).min(1).max(200),
-});
+export const SyncPushRequestSchema = z
+  .object({
+    mutations: z.array(PushItemMutationSchema).min(1).max(200),
+  })
+  .strict();
 export type SyncPushRequest = z.infer<typeof SyncPushRequestSchema>;
 
 export const SyncPushResponseSchema = z.object({
@@ -55,8 +59,11 @@ export const AuditLogEventSchema = z.enum([
   'LOGIN_RECOVERY_OK',
   'TOKEN_REFRESH_REUSE_DETECTED',
   'DEVICE_REVOKED',
+  'SESSION_REVOKED',
   'VAULT_SYNC_PUSH',
   'MASTER_ROTATED',
+  'ROLLBACK_DETECTED',
+  'INTEGRITY_FAILURE',
 ]);
 export type AuditLogEvent = z.infer<typeof AuditLogEventSchema>;
 

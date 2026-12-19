@@ -26,6 +26,8 @@ export type {
 export { D1KVStore } from './storage/d1-kv.js';
 export { MemoryKVStore, MemoryBitwardenStorage } from './storage/memory.js';
 export { GoogleSheetsBitwardenAdapter } from './storage/google-sheets.js';
+export { StorageIntegrityError } from './storage/errors.js';
+export { migrateLegacySheetEncryption } from './storage/migration.js';
 export type { BitwardenStorageAdapter } from './storage/interface.js';
 export type {
   BitwardenWorkerEnv,

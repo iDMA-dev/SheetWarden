@@ -1,14 +1,26 @@
+import { z } from 'zod';
 import {
   base64ToBytes,
   bytesToBase64Url,
   toBufferSource,
   utf8ToBytes,
 } from '@hugo-pass/crypto-core';
-import type {
-  AuditLogEntry,
-  EncryptedVaultItem,
-  VaultMeta,
+import {
+  EncryptedVaultItemSchema,
+  VaultMetaSchema,
+  type AuditLogEntry,
+  type EncryptedVaultItem,
+  type VaultMeta,
 } from '@hugo-pass/shared-types';
+import { safeJsonParse } from '../security/body-limit.js';
+import {
+  decryptServerSecret,
+  encryptServerSecret,
+  isEncryptedEnvelope,
+  sha256Hex,
+  type ServerEncKeyInput,
+  type WorkerEncryptionPurpose,
+} from '../security/server-crypto.js';
 import type { KVStore, ServerAuthRecord, VaultStorageAdapter } from '../types.js';
 
 const SHEETS_API_BASE = 'https://sheets.googleapis.com/v4/spreadsheets';
@@ -19,11 +31,31 @@ const TAB_META = 'VaultMeta';
 const TAB_ITEMS = 'VaultItems';
 const TAB_AUDIT = 'AuditLogs';
 
+export class WorkerStorageIntegrityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WorkerStorageIntegrityError';
+  }
+}
+
+export const ServerAuthRecordSchema = z
+  .object({
+    serverSalt: z.string().min(8).max(256),
+    serverAuthHash: z.string().min(16).max(512),
+    encryptedTotpSecret: z.string().min(1).max(4096),
+    recoveryCodeHashes: z.array(z.string().min(16).max(256)).max(50),
+    authGeneration: z.number().int().min(1).max(1_000_000_000),
+    updatedAt: z.number().int().min(0),
+  })
+  .strict();
+
 export interface GoogleSheetsConfig {
   serviceAccountEmail: string;
   privateKeyPem: string;
   spreadsheetId: string;
   kv: KVStore;
+  serverEncKey?: ServerEncKeyInput;
+  allowPlaintextDev?: boolean;
   fetchImpl?: typeof fetch;
 }
 
@@ -44,13 +76,20 @@ export class GoogleSheetsStorageAdapter implements VaultStorageAdapter {
   private readonly privateKeyPem: string;
   private readonly spreadsheetId: string;
   private readonly kv: KVStore;
+  private readonly serverEncKey?: ServerEncKeyInput;
   private readonly fetchFn: typeof fetch;
 
   constructor(config: GoogleSheetsConfig) {
+    if (!config.serverEncKey && !config.allowPlaintextDev) {
+      throw new WorkerStorageIntegrityError(
+        'GoogleSheetsStorageAdapter requires serverEncKey unless allowPlaintextDev=true',
+      );
+    }
     this.email = config.serviceAccountEmail;
     this.privateKeyPem = config.privateKeyPem;
     this.spreadsheetId = config.spreadsheetId;
     this.kv = config.kv;
+    this.serverEncKey = config.serverEncKey;
     const rawFetch = config.fetchImpl;
     this.fetchFn =
       !rawFetch || rawFetch === globalThis.fetch
@@ -59,9 +98,25 @@ export class GoogleSheetsStorageAdapter implements VaultStorageAdapter {
   }
 
   private async getAccessToken(): Promise<string> {
-    const cacheKey = `google:oauth_token:${this.spreadsheetId}`;
+    const contextHash = await sha256Hex(`${this.email.trim().toLowerCase()}|${this.spreadsheetId}`);
+    const cacheKey = `google:oauth_token:v2:${contextHash}`;
+    const aad = `hugo-pass:google-at:v2:${contextHash}`;
     const cached = await this.kv.get(cacheKey);
-    if (cached) return cached;
+    if (cached) {
+      if (this.serverEncKey) {
+        if (isEncryptedEnvelope(cached)) {
+          try {
+            return await decryptServerSecret(this.serverEncKey, cached, aad, 'google-at');
+          } catch {
+            await this.kv.delete(cacheKey);
+          }
+        } else {
+          await this.kv.delete(cacheKey);
+        }
+      } else if (!isEncryptedEnvelope(cached)) {
+        return cached;
+      }
+    }
 
     const nowSec = Math.floor(Date.now() / 1000);
     const header = bytesToBase64Url(utf8ToBytes(JSON.stringify({ alg: 'RS256', typ: 'JWT' })));
@@ -106,7 +161,10 @@ export class GoogleSheetsStorageAdapter implements VaultStorageAdapter {
     }
     const data = (await resp.json()) as { access_token: string; expires_in?: number };
     const ttl = Math.max(300, (data.expires_in ?? 3600) - 600);
-    await this.kv.put(cacheKey, data.access_token, { expirationTtl: ttl });
+    const toCache = this.serverEncKey
+      ? await encryptServerSecret(this.serverEncKey, data.access_token, aad, 'google-at')
+      : data.access_token;
+    await this.kv.put(cacheKey, toCache, { expirationTtl: ttl });
     return data.access_token;
   }
 
@@ -201,17 +259,74 @@ export class GoogleSheetsStorageAdapter implements VaultStorageAdapter {
     }
   }
 
-  private async getMetaEntry<T>(keyName: string): Promise<T | null> {
-    const rows = await this.readRange(`${TAB_META}!A2:C50`);
-    const found = rows.find((r) => r[0] === keyName);
-    if (!found || !found[1]) return null;
-    return JSON.parse(found[1]) as T;
+  private metaAad(keyName: string): string {
+    return `hugo-pass:${keyName}:v1:${this.spreadsheetId}`;
   }
 
-  private async setMetaEntry(keyName: string, value: unknown): Promise<void> {
+  private async getMetaEntry<T>(
+    keyName: string,
+    purpose: WorkerEncryptionPurpose,
+    schema: z.ZodType<T>,
+  ): Promise<T | null> {
+    const rows = await this.readRange(`${TAB_META}!A2:C50`);
+    const matches = rows.filter((r) => r[0] === keyName);
+    if (matches.length > 1) {
+      throw new WorkerStorageIntegrityError(`Duplicate '${keyName}' row in VaultMeta`);
+    }
+    const found = matches[0];
+    if (!found || !found[1]) return null;
+
+    let rawJson: string;
+    if (this.serverEncKey) {
+      if (!isEncryptedEnvelope(found[1])) {
+        throw new WorkerStorageIntegrityError(
+          `Plaintext '${keyName}' rejected while at-rest encryption is enabled`,
+        );
+      }
+      try {
+        rawJson = await decryptServerSecret(
+          this.serverEncKey,
+          found[1],
+          this.metaAad(keyName),
+          purpose,
+        );
+      } catch {
+        throw new WorkerStorageIntegrityError(
+          `Failed to decrypt or verify '${keyName}' in VaultMeta`,
+        );
+      }
+    } else {
+      if (isEncryptedEnvelope(found[1])) {
+        throw new WorkerStorageIntegrityError(
+          `Encrypted '${keyName}' cannot be read without serverEncKey`,
+        );
+      }
+      rawJson = found[1];
+    }
+
+    const parsed = safeJsonParse(rawJson);
+    const validated = schema.safeParse(parsed);
+    if (!validated.success) {
+      throw new WorkerStorageIntegrityError(
+        `Invalid '${keyName}' schema in VaultMeta`,
+      );
+    }
+    return validated.data;
+  }
+
+  private async setMetaEntry<T>(
+    keyName: string,
+    value: T,
+    purpose: WorkerEncryptionPurpose,
+    schema: z.ZodType<T>,
+  ): Promise<void> {
+    const validated = schema.parse(value);
     const rows = await this.readRange(`${TAB_META}!A2:C50`);
     const rowIdx = rows.findIndex((r) => r[0] === keyName);
-    const serialized = JSON.stringify(value);
+    const json = JSON.stringify(validated);
+    const serialized = this.serverEncKey
+      ? await encryptServerSecret(this.serverEncKey, json, this.metaAad(keyName), purpose)
+      : json;
     const updatedAt = String(Date.now());
     if (rowIdx >= 0) {
       const sheetRow = rowIdx + 2;
@@ -224,23 +339,24 @@ export class GoogleSheetsStorageAdapter implements VaultStorageAdapter {
   }
 
   async getVaultMeta(): Promise<VaultMeta | null> {
-    return this.getMetaEntry<VaultMeta>('vault_meta');
+    return this.getMetaEntry('vault_meta', 'meta', VaultMetaSchema);
   }
 
   async saveVaultMeta(meta: VaultMeta): Promise<void> {
-    await this.setMetaEntry('vault_meta', meta);
+    await this.setMetaEntry('vault_meta', meta, 'meta', VaultMetaSchema);
   }
 
   async getAuthRecord(): Promise<ServerAuthRecord | null> {
-    return this.getMetaEntry<ServerAuthRecord>('auth_record');
+    return this.getMetaEntry('auth_record', 'auth', ServerAuthRecordSchema);
   }
 
   async saveAuthRecord(record: ServerAuthRecord): Promise<void> {
-    await this.setMetaEntry('auth_record', record);
+    await this.setMetaEntry('auth_record', record, 'auth', ServerAuthRecordSchema);
   }
 
   async listItems(): Promise<EncryptedVaultItem[]> {
     const rows = await this.readRange(`${TAB_ITEMS}!A2:E`);
+    const seenIds = new Set<string>();
     const items: EncryptedVaultItem[] = [];
     for (const row of rows) {
       const itemId = row[0];
@@ -248,14 +364,26 @@ export class GoogleSheetsStorageAdapter implements VaultStorageAdapter {
       const updatedAtStr = row[2];
       const deletedStr = row[3];
       const ciphertext = row[4];
-      if (!itemId || !versionStr || !updatedAtStr || !ciphertext) continue;
-      items.push({
+      if (!itemId && !ciphertext) continue;
+      if (!itemId || !versionStr || !updatedAtStr || !ciphertext) {
+        throw new WorkerStorageIntegrityError('Malformed row in VaultItems');
+      }
+      if (seenIds.has(itemId)) {
+        throw new WorkerStorageIntegrityError(`Duplicate itemId '${itemId}' in VaultItems`);
+      }
+      seenIds.add(itemId);
+
+      const candidate = EncryptedVaultItemSchema.safeParse({
         itemId,
         version: Number(versionStr),
         updatedAt: Number(updatedAtStr),
         deleted: deletedStr === 'true',
         ciphertext,
       });
+      if (!candidate.success) {
+        throw new WorkerStorageIntegrityError(`Invalid item row '${itemId}' in VaultItems`);
+      }
+      items.push(candidate.data);
     }
     return items;
   }
@@ -266,21 +394,26 @@ export class GoogleSheetsStorageAdapter implements VaultStorageAdapter {
     const existingRows = await this.readRange(`${TAB_ITEMS}!A2:A`);
     const rowMap = new Map<string, number>();
     existingRows.forEach((row, idx) => {
-      if (row[0]) rowMap.set(row[0], idx + 2);
+      if (!row[0]) return;
+      if (rowMap.has(row[0])) {
+        throw new WorkerStorageIntegrityError(`Duplicate itemId '${row[0]}' in VaultItems`);
+      }
+      rowMap.set(row[0], idx + 2);
     });
 
     const updates: Array<{ range: string; values: string[][] }> = [];
     const appends: string[][] = [];
 
     for (const item of items) {
+      const validated = EncryptedVaultItemSchema.parse(item);
       const rowData = [
-        item.itemId,
-        String(item.version),
-        String(item.updatedAt),
-        item.deleted ? 'true' : 'false',
-        item.ciphertext,
+        validated.itemId,
+        String(validated.version),
+        String(validated.updatedAt),
+        validated.deleted ? 'true' : 'false',
+        validated.ciphertext,
       ];
-      const existingRow = rowMap.get(item.itemId);
+      const existingRow = rowMap.get(validated.itemId);
       if (existingRow !== undefined) {
         updates.push({
           range: `${TAB_ITEMS}!A${existingRow}:E${existingRow}`,

@@ -1,3 +1,8 @@
+# EXPERIMENTAL 2SKD TRACK — EXCLUDED FROM PRODUCTION RELEASE
+# This worker binds Cloudflare KV (`HUGO_PASS_KV`), which is eventually consistent
+# and lacks atomic CAS primitives for strict concurrent refresh & checkpoint guarantees.
+# Use `apps/bitwarden-worker` (backed by transactional Cloudflare D1) for production.
+
 name = "hugo-pass-worker"
 main = "src/index.ts"
 compatibility_date = "2024-12-01"
@@ -5,6 +10,7 @@ compatibility_date = "2024-12-01"
 [vars]
 ALLOWED_ORIGINS = "chrome-extension://*,http://localhost:*"
 STORAGE_MODE = "google-sheets"
+SERVER_ENC_KEY_ID = "k1"
 
 # Create KV namespace via: npx wrangler kv namespace create HUGO_PASS_KV
 # Then replace the placeholder id below before running `wrangler deploy`.

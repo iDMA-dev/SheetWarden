@@ -40,14 +40,32 @@ export function generateKdfSalt(): Uint8Array {
  * - Combines Argon2id(MasterPassword, HKDF(email, kdfSalt)) with HKDF(SecretKey, kdfSalt).
  * - Splits MasterKey into independent `masterEncryptionKey` (local only) and `authKey`.
  * - Hashes `authKey` with domain separation into `clientAuthProof` for server verification.
- * - Intermediate secrets are zeroized before returning.
+ * - Intermediate Uint8Array buffers are overwritten on a best-effort basis via `wipeBytes()`
+ *   (note: JS runtimes may retain copies of immutable strings or GC-moved buffers).
  */
 export function deriveKeyHierarchy(input: DeriveKeyHierarchyInput): DerivedKeyHierarchy {
   if (input.kdfParams.alg !== 'argon2id') {
     throw new Error(`Unsupported KDF algorithm: ${String(input.kdfParams.alg)}`);
   }
-  if (input.kdfSalt.byteLength < 16) {
-    throw new Error('kdfSalt must be at least 16 bytes');
+  const { m, t, p } = input.kdfParams;
+  if (
+    !Number.isInteger(m) ||
+    !Number.isInteger(t) ||
+    !Number.isInteger(p) ||
+    m < 4096 ||
+    m > 262144 ||
+    t < 1 ||
+    t > 10 ||
+    p < 1 ||
+    p > 8 ||
+    m < 8 * p
+  ) {
+    throw new Error(
+      `Invalid or out-of-bounds Argon2id KDF parameters (m=${String(m)}, t=${String(t)}, p=${String(p)})`,
+    );
+  }
+  if (input.kdfSalt.byteLength < 16 || input.kdfSalt.byteLength > 128) {
+    throw new Error('kdfSalt must be between 16 and 128 bytes');
   }
 
   const normalizedEmail = input.email.trim().toLowerCase();

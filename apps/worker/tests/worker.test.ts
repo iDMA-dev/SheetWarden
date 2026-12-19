@@ -26,13 +26,14 @@ import type { WorkerEnv } from '../src/types.js';
 const FAST_KDF = { alg: 'argon2id' as const, m: 4096, t: 2, p: 1 };
 
 function createTestHarness() {
-  const storage = new MemoryStorageAdapter();
+  const serverEncKey = bytesToBase64(randomBytes(32));
+  const storage = new MemoryStorageAdapter(serverEncKey);
   const kv = new MemoryKVStore();
   const env: WorkerEnv = {
     HUGO_PASS_KV: kv,
     SETUP_TOKEN: 'setup-secret-token-123456',
     JWT_SECRET: 'jwt-signing-secret-at-least-32-bytes-long',
-    SERVER_ENC_KEY: bytesToBase64(randomBytes(32)),
+    SERVER_ENC_KEY: serverEncKey,
     ALLOWED_ORIGINS: 'chrome-extension://*,http://localhost:*',
   };
 
@@ -117,8 +118,10 @@ describe('Cloudflare Worker API', () => {
     });
     expect(doubleSetup.status).toBe(409);
 
-    // Ensure TOTP secret is encrypted at rest in storage
-    expect(storage.authRecord?.encryptedTotpSecret).not.toContain(totpSecret);
+    // Ensure TOTP secret & authRecord are encrypted at rest in storage
+    expect(storage.rawAuthRecord).toMatch(/^v2\.gcm\.k1\./);
+    expect(storage.rawAuthRecord).not.toContain(totpSecret);
+    expect((await storage.getAuthRecord())?.encryptedTotpSecret).not.toContain(totpSecret);
 
     // Fetch auth params
     const paramsRes = await req('/api/v1/auth/params', {
@@ -394,6 +397,7 @@ describe('Cloudflare Worker API', () => {
       privateKeyPem: pem,
       spreadsheetId: 'sheet-123',
       kv,
+      serverEncKey: bytesToBase64(randomBytes(32)),
       fetchImpl: mockFetch,
     });
 

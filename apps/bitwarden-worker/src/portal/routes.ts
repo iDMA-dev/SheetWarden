@@ -1,10 +1,40 @@
 import type { Context, Hono } from 'hono';
+import { constantTimeEqualStrings } from '@hugo-pass/crypto-core';
+import { redactSensitiveText, recordSecurityAudit } from '../security/audit.js';
+import {
+  InvalidJsonPayloadError,
+  PayloadTooLargeError,
+  readBoundedJson,
+} from '../security/body-limit.js';
+import { parseStrictOrigin } from '../security/cors.js';
 import {
   decryptAtRest,
   encryptAtRest,
   generateRandomToken,
+  sha256Base64Url,
   sha256Hex,
+  verifyMasterPasswordServer,
+  type ServerKeyring,
 } from '../security/crypto.js';
+import { consumeRateLimitBucket } from '../security/rate-limit.js';
+import {
+  assertValidWorkerSecrets,
+  resolveTrustedBaseUrl,
+  getTrustedServerOrigins,
+} from '../security/secrets.js';
+import {
+  clearAllPortalAccessTokenCaches,
+  revokeAllUserSessions,
+} from '../security/sessions.js';
+import { withVaultWriteLock, type VaultWriteLockOptions } from '../security/locks.js';
+import {
+  BODY_LIMITS,
+  PortalCreateVaultSchema,
+  PortalDisconnectSchema,
+  PortalOAuthStartSchema,
+  PortalSelectSheetSchema,
+  PortalVerifyOwnerSchema,
+} from '../security/validation.js';
 import {
   DRIVE_SHEET_MIME,
   buildGoogleAuthUrl,
@@ -18,21 +48,35 @@ import {
   revokeGoogleToken,
 } from '../storage/google-drive.js';
 import { GoogleSheetsBitwardenAdapter } from '../storage/google-sheets.js';
+import { StorageIntegrityError } from '../storage/errors.js';
 import type {
   BitwardenWorkerEnv,
+  BwCipherRecord,
+  BwFolderRecord,
+  BwUserRecord,
   KVStore,
   OAuthStateRecord,
   PortalSessionRecord,
   RegistrationCodeRecord,
   UserStorageBinding,
 } from '../types.js';
+import { PORTAL_CSS, PORTAL_JS } from './assets.js';
+import { PORTAL_KDF_JS } from './kdf-bundle.js';
 import { renderPortalHtml } from './ui.js';
 
-const PORTAL_COOKIE_NAME = 'hugo_portal_sid';
 const PORTAL_SESSION_TTL_SEC = 3600;
 const OAUTH_STATE_TTL_SEC = 600;
 const REG_CODE_TTL_SEC = 5 * 60;
 const REG_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function getPortalCookieNames(isHttps: boolean): {
+  sid: string;
+  oauthBind: string;
+} {
+  return isHttps
+    ? { sid: '__Host-hugo_portal_sid', oauthBind: '__Host-hugo_oauth_bind' }
+    : { sid: 'hugo_portal_sid', oauthBind: 'hugo_oauth_bind' };
+}
 
 /**
  * Normalizes IPv4/IPv6 client addresses so devices sharing a home IPv6 /64 prefix match cleanly.
@@ -115,9 +159,14 @@ export function isEmailAllowedForPortal(
   return list.includes(email.trim().toLowerCase());
 }
 
-function buildCookieHeader(value: string, maxAge: number, isHttps: boolean): string {
+function buildCookieHeader(
+  name: string,
+  value: string,
+  maxAge: number,
+  isHttps: boolean,
+): string {
   const parts = [
-    `${PORTAL_COOKIE_NAME}=${encodeURIComponent(value)}`,
+    `${name}=${encodeURIComponent(value)}`,
     'HttpOnly',
     'SameSite=Lax',
     'Path=/',
@@ -127,6 +176,10 @@ function buildCookieHeader(value: string, maxAge: number, isHttps: boolean): str
     parts.push('Secure');
   }
   return parts.join('; ');
+}
+
+function appendSetCookie(c: Context, cookieHeader: string): void {
+  c.res.headers.append('Set-Cookie', cookieHeader);
 }
 
 function oauthRefreshAad(email: string): string {
@@ -141,11 +194,15 @@ function oauthStateSecretAad(state: string): string {
   return `hugo-bw:oauth-state-cs:v1:${state}`;
 }
 
+function oauthStatePkceAad(state: string): string {
+  return `hugo-bw:oauth-pkce:v1:${state}`;
+}
+
 export function normalizeRegistrationCode(raw: string): string {
   return raw.trim().toUpperCase().replace(/[\s-]+/g, '');
 }
 
-function registrationCodeKey(email: string): string {
+export function registrationCodeKey(email: string): string {
   return `bw:regcode:${email.trim().toLowerCase()}`;
 }
 
@@ -164,7 +221,7 @@ function generateRegistrationCode(): string {
  */
 export async function issueRegistrationCode(
   kv: KVStore,
-  serverEncKey: string,
+  serverEncKey: string | ServerKeyring,
   email: string,
   ipHash?: string | null,
 ): Promise<{ code: string; expiresAt: number }> {
@@ -175,6 +232,7 @@ export async function issueRegistrationCode(
     serverEncKey,
     code,
     registrationCodeAad(normalizedEmail),
+    'regcode',
   );
   const now = Date.now();
   const expiresAt = now + REG_CODE_TTL_SEC * 1000;
@@ -196,9 +254,10 @@ export async function issueRegistrationCode(
  */
 export async function getActiveRegistrationCode(
   kv: KVStore,
-  serverEncKey: string,
+  serverEncKey: string | ServerKeyring,
   email: string,
 ): Promise<{
+  rawRecord: string;
   code: string;
   codeHash: string;
   ipHash: string | null;
@@ -216,13 +275,23 @@ export async function getActiveRegistrationCode(
     serverEncKey,
     rec.encryptedCode,
     registrationCodeAad(normalizedEmail),
+    'regcode',
   );
   return {
+    rawRecord: raw,
     code,
     codeHash: rec.codeHash,
     ipHash: rec.ipHash ?? null,
     expiresAt: rec.expiresAt,
   };
+}
+
+export async function consumeRegistrationCodeAtomically(
+  kv: KVStore,
+  email: string,
+  expectedRawRecord: string,
+): Promise<boolean> {
+  return kv.compareAndSwap(registrationCodeKey(email), expectedRawRecord, null);
 }
 
 /**
@@ -242,12 +311,14 @@ export async function resolveUserOAuthCredentials(
     oauthClientId?: string;
     encryptedOAuthClientSecret?: string;
   },
+  keyring?: ServerKeyring,
 ): Promise<{ clientId: string; clientSecret: string; mode: 'byo' | 'server' }> {
   if (record.oauthClientId && record.encryptedOAuthClientSecret) {
     const clientSecret = await decryptAtRest(
-      env.SERVER_ENC_KEY,
+      keyring ?? env.SERVER_ENC_KEY,
       record.encryptedOAuthClientSecret,
       oauthClientSecretAad(record.email.trim().toLowerCase()),
+      'oauth-cs',
     );
     return {
       clientId: record.oauthClientId,
@@ -276,6 +347,18 @@ export async function saveUserStorageBinding(
   binding: UserStorageBinding,
 ): Promise<void> {
   const normalized = binding.email.trim().toLowerCase();
+  if (binding.userId) {
+    const existingOwner = await kv.get(`bw:binding:uid:${binding.userId}`);
+    if (existingOwner && existingOwner.trim().toLowerCase() !== normalized) {
+      throw new Error('User ID is already bound to a different email account');
+    }
+  }
+  if (binding.googleSub) {
+    const existingSubOwner = await kv.get(`bw:binding:sub:${binding.googleSub}`);
+    if (existingSubOwner && existingSubOwner.trim().toLowerCase() !== normalized) {
+      throw new Error('Google account identity (sub) is already bound to a different email account');
+    }
+  }
   await kv.put(
     `bw:binding:email:${normalized}`,
     JSON.stringify({ ...binding, email: normalized }),
@@ -283,6 +366,211 @@ export async function saveUserStorageBinding(
   if (binding.userId) {
     await kv.put(`bw:binding:uid:${binding.userId}`, normalized);
   }
+  if (binding.googleSub) {
+    await kv.put(`bw:binding:sub:${binding.googleSub}`, normalized);
+  }
+}
+
+function isPendingLegacyOwnerVerification(
+  binding: UserStorageBinding | null,
+): boolean {
+  return Boolean(binding?.userId && !binding.googleSub);
+}
+
+function checkPortalBindingAccess(
+  session: PortalSessionRecord,
+  binding: UserStorageBinding | null,
+): string | null {
+  if (!binding) return null;
+  if (isPendingLegacyOwnerVerification(binding)) {
+    return 'Owner password verification is required before performing this action.';
+  }
+  if (!binding.googleSub) return null;
+  if (!session.googleSub || !constantTimeEqualStrings(binding.googleSub, session.googleSub)) {
+    return 'Google account identity (sub) mismatch for existing storage binding.';
+  }
+  return null;
+}
+
+function assertBindingOwnerSub(
+  session: PortalSessionRecord,
+  binding: UserStorageBinding | null,
+): boolean {
+  return checkPortalBindingAccess(session, binding) === null;
+}
+
+function stableCipherSnapshot(cipher: BwCipherRecord): string {
+  const { userId: _uid, ...rest } = cipher;
+  return JSON.stringify(rest);
+}
+
+function assertTargetVaultParity(
+  currentFolders: BwFolderRecord[],
+  targetFolders: BwFolderRecord[],
+  currentCiphers: BwCipherRecord[],
+  targetCiphers: BwCipherRecord[],
+): boolean {
+  const targetFolderMap = new Map(targetFolders.map((f) => [f.id, f]));
+  for (const curFolder of currentFolders) {
+    const tgtFolder = targetFolderMap.get(curFolder.id);
+    if (!tgtFolder) return false;
+    const curTs = Date.parse(curFolder.revisionDate);
+    const tgtTs = Date.parse(tgtFolder.revisionDate);
+    if (!Number.isFinite(curTs) || !Number.isFinite(tgtTs) || tgtTs < curTs) {
+      return false;
+    }
+    if (tgtTs === curTs && tgtFolder.name !== curFolder.name) {
+      return false;
+    }
+  }
+
+  const targetCipherMap = new Map(targetCiphers.map((c) => [c.id, c]));
+  for (const curCipher of currentCiphers) {
+    const tgtCipher = targetCipherMap.get(curCipher.id);
+    if (!tgtCipher) return false;
+    const curTs = Date.parse(curCipher.revisionDate);
+    const tgtTs = Date.parse(tgtCipher.revisionDate);
+    if (!Number.isFinite(curTs) || !Number.isFinite(tgtTs) || tgtTs < curTs) {
+      return false;
+    }
+    if (
+      tgtTs === curTs &&
+      stableCipherSnapshot(tgtCipher) !== stableCipherSnapshot(curCipher)
+    ) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+async function canWriteSheetWithToken(
+  accessToken: string,
+  spreadsheetId: string,
+  fetchFn: typeof fetch,
+): Promise<boolean> {
+  try {
+    const meta = await getDriveFileMetadata(accessToken, spreadsheetId, fetchFn);
+    if (
+      meta.mimeType !== DRIVE_SHEET_MIME ||
+      meta.trashed === true ||
+      meta.capabilities?.canEdit === false
+    ) {
+      return false;
+    }
+    const rangeEnc = encodeURIComponent('BW_Users!A1:C1');
+    const getUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+      spreadsheetId,
+    )}/values/${rangeEnc}`;
+    const getResp = await fetchFn(getUrl, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!getResp.ok) {
+      return false;
+    }
+    let headerRow = ['id', 'updated_at', 'data_json'];
+    try {
+      const data = (await getResp.json()) as { values?: string[][] };
+      if (data.values?.[0] && data.values[0].length > 0) {
+        headerRow = data.values[0];
+      }
+    } catch {
+      // Keep default header row if response body is empty
+    }
+
+    // Non-destructive idempotent write probe on the header row to verify write permission
+    const putUrl = `${getUrl}?valueInputOption=RAW`;
+    const putResp = await fetchFn(putUrl, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        range: 'BW_Users!A1:C1',
+        majorDimension: 'ROWS',
+        values: [headerRow],
+      }),
+    });
+    return putResp.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function readActiveSheetUserWithFallback(params: {
+  env: BitwardenWorkerEnv;
+  kv: KVStore;
+  keyring: ServerKeyring;
+  session: PortalSessionRecord;
+  binding: UserStorageBinding;
+  encKey: ServerKeyring | undefined;
+  fetchFn: typeof fetch;
+}): Promise<{
+  user: BwUserRecord | null;
+  adapter: GoogleSheetsBitwardenAdapter;
+  usedSessionFallback: boolean;
+}> {
+  const { env, kv, keyring, session, binding, encKey, fetchFn } = params;
+  const allowPlaintextDev =
+    !encKey && env.ALLOW_UNENCRYPTED_SHEET_IN_DEV === 'true';
+
+  const makeSessionAdapter = async () => {
+    const sessionRefresh = await decryptAtRest(
+      keyring,
+      session.encryptedRefreshToken,
+      oauthRefreshAad(session.email),
+      'oauth-rt',
+    );
+    const sessionOauth = await resolveUserOAuthCredentials(env, session, keyring);
+    return new GoogleSheetsBitwardenAdapter({
+      authMode: 'oauth-refresh',
+      oauthClientId: sessionOauth.clientId,
+      oauthClientSecret: sessionOauth.clientSecret,
+      refreshToken: sessionRefresh,
+      userEmail: session.email,
+      spreadsheetId: binding.spreadsheetId,
+      kv,
+      serverEncKey: encKey,
+      allowPlaintextDev,
+      fetchImpl: fetchFn,
+    });
+  };
+
+  if (binding.encryptedRefreshToken) {
+    try {
+      const oldRefresh = await decryptAtRest(
+        keyring,
+        binding.encryptedRefreshToken,
+        oauthRefreshAad(session.email),
+        'oauth-rt',
+      );
+      const oldOauth = await resolveUserOAuthCredentials(env, binding, keyring);
+      const oldAdapter = new GoogleSheetsBitwardenAdapter({
+        authMode: 'oauth-refresh',
+        oauthClientId: oldOauth.clientId,
+        oauthClientSecret: oldOauth.clientSecret,
+        refreshToken: oldRefresh,
+        userEmail: session.email,
+        spreadsheetId: binding.spreadsheetId,
+        kv,
+        serverEncKey: encKey,
+        allowPlaintextDev,
+        fetchImpl: fetchFn,
+      });
+      const user = await oldAdapter.getUserByEmail(session.email);
+      return { user, adapter: oldAdapter, usedSessionFallback: false };
+    } catch (err) {
+      if (err instanceof StorageIntegrityError) {
+        throw err;
+      }
+      // Old OAuth grant may be revoked (invalid_grant / 401 / 403): fall back to active session credentials on the pinned binding.spreadsheetId.
+    }
+  }
+
+  const sessionAdapter = await makeSessionAdapter();
+  const user = await sessionAdapter.getUserByEmail(session.email);
+  return { user, adapter: sessionAdapter, usedSessionFallback: true };
 }
 
 export async function resolveEmailByUserId(
@@ -293,15 +581,17 @@ export async function resolveEmailByUserId(
 }
 
 interface GoogleErrorPayload {
-  error?: {
-    code?: number;
-    message?: string;
-    status?: string;
-    details?: Array<{
-      reason?: string;
-      metadata?: { service?: string };
-    }>;
-  } | string;
+  error?:
+    | {
+        code?: number;
+        message?: string;
+        status?: string;
+        details?: Array<{
+          reason?: string;
+          metadata?: { service?: string };
+        }>;
+      }
+    | string;
   error_description?: string;
 }
 
@@ -316,9 +606,16 @@ function parseGoogleErrorPayload(raw: string): GoogleErrorPayload | null {
 }
 
 export function formatPortalUpstreamError(err: unknown): {
-  status: 400 | 401 | 403 | 502 | 500;
+  status: 400 | 401 | 403 | 413 | 502 | 500;
   message: string;
 } {
+  if (err instanceof PayloadTooLargeError) {
+    return { status: 413, message: err.message };
+  }
+  if (err instanceof InvalidJsonPayloadError) {
+    return { status: 400, message: err.message };
+  }
+
   const raw = err instanceof Error ? err.message : String(err);
   const parsed = parseGoogleErrorPayload(raw);
 
@@ -378,16 +675,35 @@ export function formatPortalUpstreamError(err: unknown): {
       errObj?.message ||
       parsed?.error_description ||
       (typeof parsed?.error === 'string' ? parsed.error : '');
-    const detail = rawDetail.replace(/\s+/g, ' ').trim().slice(0, 260);
+    const safeDetail = redactSensitiveText(rawDetail).replace(/\s+/g, ' ').trim().slice(0, 180);
     const status: 400 | 401 | 403 | 502 =
       code === 401 ? 401 : code === 403 ? 403 : code === 400 || code === 404 ? 400 : 502;
     return {
       status,
-      message: detail ? `Google API error (${code}): ${detail}` : `Google API error (${code})`,
+      message: safeDetail
+        ? `Google API error (${code}): ${safeDetail}`
+        : `Google API error (${code})`,
     };
   }
 
   return { status: 500, message: 'Internal server error' };
+}
+
+function getRequestOriginFromHeaders(c: Context): string | null {
+  const originHeader = c.req.header('Origin');
+  if (originHeader) {
+    const parsed = parseStrictOrigin(originHeader);
+    return parsed ? parsed.origin : 'INVALID';
+  }
+  const referer = c.req.header('Referer');
+  if (referer) {
+    try {
+      return new URL(referer).origin;
+    } catch {
+      return 'INVALID';
+    }
+  }
+  return null;
 }
 
 export function registerPortalRoutes<
@@ -397,7 +713,7 @@ export function registerPortalRoutes<
   },
 >(
   app: Hono<Env>,
-  options: { fetchImpl?: typeof fetch } = {},
+  options: { fetchImpl?: typeof fetch; lockOptions?: VaultWriteLockOptions } = {},
 ) {
   const rawFetch = options.fetchImpl;
   const fetchFn: typeof fetch =
@@ -405,97 +721,209 @@ export function registerPortalRoutes<
       ? (input, init) => globalThis.fetch(input, init)
       : (input, init) => rawFetch(input, init);
 
-  async function requirePortalSession(
-    c: Context<Env>,
-  ): Promise<{ session: PortalSessionRecord; accessToken: string } | Response> {
-    const cookies = parseCookieHeader(c.req.header('Cookie'));
-    const sid = cookies[PORTAL_COOKIE_NAME];
-    if (!sid) {
-      return c.json({ error: 'Not authenticated' }, 401);
+  function getPortalContext(c: Context<Env>) {
+    const { keyring } = assertValidWorkerSecrets(c.env);
+    const trustedBaseUrl = resolveTrustedBaseUrl(c, c.env);
+    const isHttps = trustedBaseUrl.startsWith('https://');
+    const cookieNames = getPortalCookieNames(isHttps);
+    return { keyring, trustedBaseUrl, isHttps, cookieNames };
+  }
+
+  // CSRF Origin & Sec-Fetch-Site protection on ALL Portal state-changing requests
+  app.use('/portal/*', async (c, next) => {
+    const method = c.req.method.toUpperCase();
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+      await next();
+      return;
     }
+
+    const secFetchSite = c.req.header('Sec-Fetch-Site')?.trim().toLowerCase();
+    if (secFetchSite && secFetchSite !== 'same-origin') {
+      return c.json({ error: 'Forbidden cross-site request' }, 403);
+    }
+
+    const trustedOrigins = getTrustedServerOrigins(c, c.env);
+    const reqOrigin = getRequestOriginFromHeaders(c);
+    if (reqOrigin === 'INVALID' || (reqOrigin !== null && !trustedOrigins.has(reqOrigin))) {
+      return c.json({ error: 'Forbidden origin' }, 403);
+    }
+    if (reqOrigin === null && secFetchSite !== 'same-origin') {
+      return c.json({ error: 'Origin or Sec-Fetch-Site header required' }, 403);
+    }
+
+    await next();
+  });
+
+  async function readPortalSession(
+    c: Context<Env>,
+  ): Promise<{ sid: string; session: PortalSessionRecord } | null> {
+    const { cookieNames } = getPortalContext(c);
+    const cookies = parseCookieHeader(c.req.header('Cookie'));
+    const sid = cookies[cookieNames.sid];
+    if (!sid) return null;
+
     const kv = c.get('kv');
     const raw = await kv.get(`bw:portal:sid:${sid}`);
-    if (!raw) {
-      return c.json({ error: 'Portal session expired' }, 401);
+    if (!raw) return null;
+
+    let session: PortalSessionRecord;
+    try {
+      session = JSON.parse(raw) as PortalSessionRecord;
+    } catch {
+      await kv.delete(`bw:portal:sid:${sid}`);
+      return null;
     }
-    const session = JSON.parse(raw) as PortalSessionRecord;
+    if (
+      !session.email ||
+      !session.csrfToken ||
+      typeof session.expiresAt !== 'number' ||
+      Date.now() >= session.expiresAt
+    ) {
+      await kv.delete(`bw:portal:sid:${sid}`);
+      return null;
+    }
+    return { sid, session };
+  }
+
+  async function requirePortalSession(
+    c: Context<Env>,
+    opts: { verifyCsrf?: boolean } = {},
+  ): Promise<{ sid: string; session: PortalSessionRecord; accessToken: string } | Response> {
+    const found = await readPortalSession(c);
+    if (!found) {
+      return c.json({ error: 'Not authenticated' }, 401);
+    }
+    const { sid, session } = found;
+
+    if (opts.verifyCsrf) {
+      const providedCsrf = c.req.header('X-Portal-CSRF')?.trim() ?? '';
+      if (!providedCsrf || !constantTimeEqualStrings(providedCsrf, session.csrfToken)) {
+        return c.json({ error: 'Invalid or missing CSRF token' }, 403);
+      }
+    }
+
+    const { keyring } = getPortalContext(c);
     const refreshToken = await decryptAtRest(
-      c.env.SERVER_ENC_KEY,
+      keyring,
       session.encryptedRefreshToken,
       oauthRefreshAad(session.email),
+      'oauth-rt',
     );
-    const { clientId, clientSecret } = await resolveUserOAuthCredentials(c.env, session);
+    const { clientId, clientSecret } = await resolveUserOAuthCredentials(
+      c.env,
+      session,
+      keyring,
+    );
     const tokenRes = await refreshGoogleAccessToken({
       refreshToken,
       clientId,
       clientSecret,
       fetchImpl: fetchFn,
     });
-    return { session, accessToken: tokenRes.accessToken };
+    return { sid, session, accessToken: tokenRes.accessToken };
   }
+
+  app.get('/portal/assets/portal.css', (c) => {
+    c.header('Content-Type', 'text/css; charset=utf-8');
+    c.header('Cache-Control', 'public, max-age=300');
+    return c.body(PORTAL_CSS);
+  });
+
+  app.get('/portal/assets/kdf.js', (c) => {
+    c.header('Content-Type', 'application/javascript; charset=utf-8');
+    c.header('Cache-Control', 'public, max-age=300');
+    return c.body(PORTAL_KDF_JS);
+  });
+
+  app.get('/portal/assets/portal.js', (c) => {
+    c.header('Content-Type', 'application/javascript; charset=utf-8');
+    c.header('Cache-Control', 'public, max-age=300');
+    return c.body(PORTAL_JS);
+  });
 
   app.get('/', (c) => {
     c.header('Content-Type', 'text/html; charset=utf-8');
+    c.header(
+      'Content-Security-Policy',
+      "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'",
+    );
     c.header('X-Frame-Options', 'DENY');
     c.header('Referrer-Policy', 'no-referrer');
+    c.header(
+      'Permissions-Policy',
+      'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
+    );
     return c.body(renderPortalHtml());
   });
 
   app.post('/portal/auth/google/start', async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as {
-      clientId?: string;
-      clientSecret?: string;
-    };
-    const clientId = (body.clientId ?? '').trim();
-    const clientSecret = (body.clientSecret ?? '').trim();
-    if (
-      !clientId ||
-      /\s/.test(clientId) ||
-      clientId.length < 10 ||
-      clientId.length > 256
-    ) {
-      return c.json(
-        { error: 'Google OAuth Client ID không hợp lệ (10–256 ký tự, không khoảng trắng).' },
-        400,
-      );
+    const kv = c.get('kv');
+    const ipHash = (await getClientIpHash(c)) ?? 'unknown';
+    const rl = await consumeRateLimitBucket(kv, `bw:rl:oauth:${ipHash}`, 20, 15 * 60);
+    if (!rl.allowed) {
+      c.header('Retry-After', String(rl.retryAfterSeconds));
+      return c.json({ error: 'Too many OAuth attempts. Try again later.' }, 429);
     }
-    if (
-      !clientSecret ||
-      /\s/.test(clientSecret) ||
-      clientSecret.length < 8 ||
-      clientSecret.length > 256
-    ) {
+
+    const rawBody = await readBoundedJson(c, BODY_LIMITS.AUTH_SMALL);
+    const parsed = PortalOAuthStartSchema.safeParse(rawBody);
+    if (!parsed.success) {
       return c.json(
-        { error: 'Google OAuth Client Secret không hợp lệ (8–256 ký tự, không khoảng trắng).' },
+        {
+          error:
+            parsed.error.issues[0]?.message ??
+            'Google OAuth Client ID / Secret không hợp lệ.',
+        },
         400,
       );
     }
 
-    const kv = c.get('kv');
+    const { keyring, trustedBaseUrl, isHttps, cookieNames } = getPortalContext(c);
+    const { clientId, clientSecret } = parsed.data;
+
     const state = generateRandomToken(24);
-    const encryptedOAuthClientSecret = await encryptAtRest(
-      c.env.SERVER_ENC_KEY,
-      clientSecret,
-      oauthStateSecretAad(state),
-    );
+    const browserSecret = generateRandomToken(32);
+    const codeVerifier = generateRandomToken(32);
+    const codeChallenge = await sha256Base64Url(codeVerifier);
+    const browserBindingHash = await sha256Hex(`${browserSecret}:${state}`);
+    const now = Date.now();
+
+    const [encryptedOAuthClientSecret, encryptedCodeVerifier] = await Promise.all([
+      encryptAtRest(keyring, clientSecret, oauthStateSecretAad(state), 'oauth-state'),
+      encryptAtRest(keyring, codeVerifier, oauthStatePkceAad(state), 'oauth-pkce'),
+    ]);
+
     const stateRec: OAuthStateRecord = {
       mode: 'byo',
+      browserBindingHash,
+      encryptedCodeVerifier,
       oauthClientId: clientId,
       encryptedOAuthClientSecret,
-      createdAt: Date.now(),
+      createdAt: now,
+      expiresAt: now + OAUTH_STATE_TTL_SEC * 1000,
     };
     await kv.put(`bw:oauth:state:${state}`, JSON.stringify(stateRec), {
       expirationTtl: OAUTH_STATE_TTL_SEC,
     });
 
-    const url = new URL(c.req.url);
-    const redirectUri = `${url.protocol}//${url.host}/portal/auth/google/callback`;
+    const redirectUri = `${trustedBaseUrl}/portal/auth/google/callback`;
+    appendSetCookie(
+      c,
+      buildCookieHeader(cookieNames.oauthBind, browserSecret, OAUTH_STATE_TTL_SEC, isHttps),
+    );
     return c.json({
-      authUrl: buildGoogleAuthUrl({ clientId, redirectUri, state }),
+      authUrl: buildGoogleAuthUrl({ clientId, redirectUri, state, codeChallenge }),
     });
   });
 
   app.get('/portal/auth/google', async (c) => {
+    const kv = c.get('kv');
+    const ipHash = (await getClientIpHash(c)) ?? 'unknown';
+    const rl = await consumeRateLimitBucket(kv, `bw:rl:oauth:${ipHash}`, 20, 15 * 60);
+    if (!rl.allowed) {
+      return c.redirect('/?error=' + encodeURIComponent('Too many OAuth attempts. Try again later.'));
+    }
+
     const clientId = c.env.GOOGLE_OAUTH_CLIENT_ID;
     const clientSecret = c.env.GOOGLE_OAUTH_CLIENT_SECRET;
     if (!clientId || !clientSecret) {
@@ -507,19 +935,37 @@ export function registerPortalRoutes<
       );
     }
 
-    const kv = c.get('kv');
+    const { keyring, trustedBaseUrl, isHttps, cookieNames } = getPortalContext(c);
     const state = generateRandomToken(24);
+    const browserSecret = generateRandomToken(32);
+    const codeVerifier = generateRandomToken(32);
+    const codeChallenge = await sha256Base64Url(codeVerifier);
+    const browserBindingHash = await sha256Hex(`${browserSecret}:${state}`);
+    const now = Date.now();
+    const encryptedCodeVerifier = await encryptAtRest(
+      keyring,
+      codeVerifier,
+      oauthStatePkceAad(state),
+      'oauth-pkce',
+    );
+
     const stateRec: OAuthStateRecord = {
       mode: 'server',
-      createdAt: Date.now(),
+      browserBindingHash,
+      encryptedCodeVerifier,
+      createdAt: now,
+      expiresAt: now + OAUTH_STATE_TTL_SEC * 1000,
     };
     await kv.put(`bw:oauth:state:${state}`, JSON.stringify(stateRec), {
       expirationTtl: OAUTH_STATE_TTL_SEC,
     });
 
-    const url = new URL(c.req.url);
-    const redirectUri = `${url.protocol}//${url.host}/portal/auth/google/callback`;
-    return c.redirect(buildGoogleAuthUrl({ clientId, redirectUri, state }));
+    const redirectUri = `${trustedBaseUrl}/portal/auth/google/callback`;
+    appendSetCookie(
+      c,
+      buildCookieHeader(cookieNames.oauthBind, browserSecret, OAUTH_STATE_TTL_SEC, isHttps),
+    );
+    return c.redirect(buildGoogleAuthUrl({ clientId, redirectUri, state, codeChallenge }));
   });
 
   app.get('/portal/auth/google/callback', async (c) => {
@@ -533,21 +979,51 @@ export function registerPortalRoutes<
       return c.redirect('/?error=' + encodeURIComponent('Thiếu code hoặc state OAuth.'));
     }
 
+    const { keyring, trustedBaseUrl, isHttps, cookieNames } = getPortalContext(c);
+    const cookies = parseCookieHeader(c.req.header('Cookie'));
+    const browserSecret = cookies[cookieNames.oauthBind];
+    if (!browserSecret) {
+      return c.redirect(
+        '/?error=' + encodeURIComponent('OAuth browser binding cookie is missing or expired.'),
+      );
+    }
+
     const kv = c.get('kv');
     const stateKey = `bw:oauth:state:${state}`;
     const validStateRaw = await kv.get(stateKey);
     if (!validStateRaw) {
       return c.redirect('/?error=' + encodeURIComponent('OAuth state không hợp lệ hoặc đã hết hạn.'));
     }
-    await kv.delete(stateKey);
 
-    let stateRec: OAuthStateRecord = { mode: 'server', createdAt: 0 };
-    if (validStateRaw !== '1') {
-      try {
-        stateRec = JSON.parse(validStateRaw) as OAuthStateRecord;
-      } catch {
-        return c.redirect('/?error=' + encodeURIComponent('OAuth state bị hỏng.'));
-      }
+    let stateRec: OAuthStateRecord;
+    try {
+      stateRec = JSON.parse(validStateRaw) as OAuthStateRecord;
+    } catch {
+      return c.redirect('/?error=' + encodeURIComponent('OAuth state bị hỏng.'));
+    }
+
+    if (
+      !stateRec.browserBindingHash ||
+      !stateRec.encryptedCodeVerifier ||
+      typeof stateRec.expiresAt !== 'number' ||
+      Date.now() > stateRec.expiresAt
+    ) {
+      await kv.delete(stateKey);
+      return c.redirect('/?error=' + encodeURIComponent('OAuth state không hợp lệ hoặc đã hết hạn.'));
+    }
+
+    const expectedBindingHash = await sha256Hex(`${browserSecret}:${state}`);
+    if (!constantTimeEqualStrings(expectedBindingHash, stateRec.browserBindingHash)) {
+      // Do NOT delete valid state on wrong browser cookie (prevents pre-auth state DoS)
+      return c.redirect(
+        '/?error=' + encodeURIComponent('OAuth state does not match the initiating browser.'),
+      );
+    }
+
+    // Consume state atomically (single-use)
+    const consumed = await kv.compareAndSwap(stateKey, validStateRaw, null);
+    if (!consumed) {
+      return c.redirect('/?error=' + encodeURIComponent('OAuth state has already been used.'));
     }
 
     let clientId = c.env.GOOGLE_OAUTH_CLIENT_ID ?? '';
@@ -558,14 +1034,20 @@ export function registerPortalRoutes<
       }
       clientId = stateRec.oauthClientId;
       clientSecret = await decryptAtRest(
-        c.env.SERVER_ENC_KEY,
+        keyring,
         stateRec.encryptedOAuthClientSecret,
         oauthStateSecretAad(state),
+        'oauth-state',
       );
     }
 
-    const reqUrl = new URL(c.req.url);
-    const redirectUri = `${reqUrl.protocol}//${reqUrl.host}/portal/auth/google/callback`;
+    const codeVerifier = await decryptAtRest(
+      keyring,
+      stateRec.encryptedCodeVerifier,
+      oauthStatePkceAad(state),
+      'oauth-pkce',
+    );
+    const redirectUri = `${trustedBaseUrl}/portal/auth/google/callback`;
 
     let exchanged: Awaited<ReturnType<typeof exchangeGoogleAuthCode>>;
     try {
@@ -574,10 +1056,11 @@ export function registerPortalRoutes<
         redirectUri,
         clientId,
         clientSecret,
+        codeVerifier,
         fetchImpl: fetchFn,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'OAuth exchange failed';
+      const msg = err instanceof Error ? redactSensitiveText(err.message) : 'OAuth exchange failed';
       return c.redirect('/?error=' + encodeURIComponent(msg));
     }
 
@@ -588,6 +1071,45 @@ export function registerPortalRoutes<
     }
 
     const existingBinding = await getUserStorageBinding(kv, exchanged.email);
+    const subOwnerEmail = await kv.get(`bw:binding:sub:${exchanged.sub}`);
+    const ipHash = (await getClientIpHash(c)) ?? 'unknown';
+
+    if (existingBinding?.googleSub && existingBinding.googleSub !== exchanged.sub) {
+      await recordSecurityAudit({
+        kv,
+        event: 'OAUTH_SUB_MISMATCH',
+        subjectEmailOrId: exchanged.email,
+        deviceId: 'portal',
+        ipHash,
+        status: 'ALERT',
+        detail: 'binding_sub_mismatch',
+      });
+      return c.redirect(
+        '/?error=' +
+          encodeURIComponent(
+            'Google account identity (sub) does not match the registered owner of this email.',
+          ),
+      );
+    }
+
+    if (subOwnerEmail && subOwnerEmail.trim().toLowerCase() !== exchanged.email) {
+      await recordSecurityAudit({
+        kv,
+        event: 'OAUTH_SUB_MISMATCH',
+        subjectEmailOrId: exchanged.email,
+        deviceId: 'portal',
+        ipHash,
+        status: 'ALERT',
+        detail: 'sub_bound_to_other_email',
+      });
+      return c.redirect(
+        '/?error=' +
+          encodeURIComponent(
+            'This Google account is already linked to a different email binding. Disconnect the previous binding first.',
+          ),
+      );
+    }
+
     const nextOAuthClientId = stateRec.mode === 'byo' ? clientId : undefined;
     const sameOAuthClient =
       existingBinding !== null &&
@@ -598,9 +1120,10 @@ export function registerPortalRoutes<
       : undefined;
     if (exchanged.refreshToken) {
       encryptedRefreshToken = await encryptAtRest(
-        c.env.SERVER_ENC_KEY,
+        keyring,
         exchanged.refreshToken,
         oauthRefreshAad(exchanged.email),
+        'oauth-rt',
       );
     }
 
@@ -616,28 +1139,101 @@ export function registerPortalRoutes<
     const encryptedOAuthClientSecret =
       stateRec.mode === 'byo'
         ? await encryptAtRest(
-            c.env.SERVER_ENC_KEY,
+            keyring,
             clientSecret,
             oauthClientSecretAad(exchanged.email),
+            'oauth-cs',
           )
         : undefined;
 
-    // Update stored binding's refresh token / OAuth client credentials if re-authenticated
-    if (existingBinding && exchanged.refreshToken) {
-      await saveUserStorageBinding(kv, {
-        ...existingBinding,
-        oauthClientId: nextOAuthClientId,
-        encryptedOAuthClientSecret,
-        encryptedRefreshToken,
-        updatedAt: new Date().toISOString(),
-      });
+    let callbackWarning: string | null = null;
+    if (existingBinding) {
+      if (isPendingLegacyOwnerVerification(existingBinding)) {
+        // Legacy registered binding lacks Google `sub`: preserve existing working binding and require owner password verification on Portal.
+        await recordSecurityAudit({
+          kv,
+          event: 'OAUTH_LEGACY_SUB_PENDING',
+          subjectEmailOrId: exchanged.email,
+          deviceId: 'portal',
+          ipHash,
+          status: 'ALERT',
+        });
+        callbackWarning =
+          'Owner password verification is required on the Portal to bind your Google account identity (sub) and apply the reconnected OAuth credentials.';
+      } else {
+        callbackWarning = await withVaultWriteLock(
+          kv,
+          {
+            userId: existingBinding.userId,
+            spreadsheetIds: [existingBinding.spreadsheetId],
+          },
+          async () => {
+            const freshBinding = await getUserStorageBinding(kv, exchanged.email);
+            if (!freshBinding) return null;
+            if (isPendingLegacyOwnerVerification(freshBinding)) {
+              await recordSecurityAudit({
+                kv,
+                event: 'OAUTH_LEGACY_SUB_PENDING',
+                subjectEmailOrId: exchanged.email,
+                deviceId: 'portal',
+                ipHash,
+                status: 'ALERT',
+              });
+              return 'Owner password verification is required on the Portal to bind your Google account identity (sub) and apply the reconnected OAuth credentials.';
+            }
+
+            const hasWriteAccess = await canWriteSheetWithToken(
+              exchanged.accessToken,
+              freshBinding.spreadsheetId,
+              fetchFn,
+            );
+            if (!hasWriteAccess) {
+              // Do NOT overwrite existing working binding if the new OAuth app lacks drive.file write access to the active Sheet.
+              await recordSecurityAudit({
+                kv,
+                event: 'OAUTH_RECONNECT_SHEET_NOT_WRITABLE',
+                subjectEmailOrId: exchanged.email,
+                deviceId: 'portal',
+                ipHash,
+                status: 'ALERT',
+                detail: `sheet:${freshBinding.spreadsheetId}`,
+              });
+              return 'The reconnected Google OAuth app cannot write to your active Google Sheet under drive.file. Your previous vault connection was preserved.';
+            }
+
+            await saveUserStorageBinding(kv, {
+              ...freshBinding,
+              googleSub: exchanged.sub,
+              oauthClientId: nextOAuthClientId,
+              encryptedOAuthClientSecret:
+                nextOAuthClientId !== undefined
+                  ? encryptedOAuthClientSecret
+                  : undefined,
+              encryptedRefreshToken,
+              updatedAt: new Date().toISOString(),
+            });
+            await clearAllPortalAccessTokenCaches(kv, exchanged.email);
+            return null;
+          },
+          options.lockOptions,
+        );
+      }
+    }
+
+    // Rotate any pre-existing Portal SID
+    const oldSid = cookies[cookieNames.sid];
+    if (oldSid) {
+      await kv.delete(`bw:portal:sid:${oldSid}`);
     }
 
     const sid = generateRandomToken(24);
+    const csrfToken = generateRandomToken(32);
     const now = Date.now();
     const session: PortalSessionRecord = {
       sessionId: sid,
       email: exchanged.email,
+      googleSub: exchanged.sub,
+      csrfToken,
       oauthClientId: nextOAuthClientId,
       encryptedOAuthClientSecret,
       encryptedRefreshToken,
@@ -648,11 +1244,21 @@ export function registerPortalRoutes<
       expirationTtl: PORTAL_SESSION_TTL_SEC,
     });
 
-    c.header(
-      'Set-Cookie',
-      buildCookieHeader(sid, PORTAL_SESSION_TTL_SEC, reqUrl.protocol === 'https:'),
+    await recordSecurityAudit({
+      kv,
+      event: 'PORTAL_OAUTH_LOGIN',
+      subjectEmailOrId: exchanged.email,
+      deviceId: 'portal',
+      ipHash,
+      status: 'SUCCESS',
+      detail: `mode:${stateRec.mode}`,
+    });
+
+    appendSetCookie(c, buildCookieHeader(cookieNames.oauthBind, '', 0, isHttps));
+    appendSetCookie(c, buildCookieHeader(cookieNames.sid, sid, PORTAL_SESSION_TTL_SEC, isHttps));
+    return c.redirect(
+      callbackWarning ? `/?warning=${encodeURIComponent(callbackWarning)}` : '/',
     );
-    return c.redirect('/');
   });
 
   app.get('/portal/api/me', async (c) => {
@@ -661,28 +1267,19 @@ export function registerPortalRoutes<
     );
     const backupServerUrl = c.env.BACKUP_SERVER_URL?.trim() || null;
 
-    const cookies = parseCookieHeader(c.req.header('Cookie'));
-    const sid = cookies[PORTAL_COOKIE_NAME];
-    if (!sid) {
+    const found = await readPortalSession(c);
+    if (!found) {
       return c.json({
         authenticated: false,
         serverOAuthEnabled,
         backupServerUrl,
       });
     }
+    const { session } = found;
+    const { keyring } = getPortalContext(c);
     const kv = c.get('kv');
-    const raw = await kv.get(`bw:portal:sid:${sid}`);
-    if (!raw) {
-      return c.json({
-        authenticated: false,
-        serverOAuthEnabled,
-        backupServerUrl,
-      });
-    }
-    const session = JSON.parse(raw) as PortalSessionRecord;
     const binding = await getUserStorageBinding(kv, session.email);
 
-    // Strip encryptedRefreshToken and encryptedOAuthClientSecret before returning to frontend!
     const safeBinding = binding
       ? {
           email: binding.email,
@@ -712,7 +1309,7 @@ export function registerPortalRoutes<
       } else {
         const active = await getActiveRegistrationCode(
           kv,
-          c.env.SERVER_ENC_KEY,
+          keyring,
           session.email,
         );
         registration = {
@@ -723,13 +1320,19 @@ export function registerPortalRoutes<
       }
     }
 
+    c.header('Cache-Control', 'no-store');
     return c.json({
       authenticated: true,
       email: session.email,
+      csrfToken: session.csrfToken,
       oauthMode,
       oauthClientIdPreview,
       serverOAuthEnabled,
       backupServerUrl,
+      needsSubVerification: Boolean(binding?.userId && !binding.googleSub),
+      oauthClientMismatch: Boolean(
+        binding && (binding.oauthClientId ?? '') !== (session.oauthClientId ?? ''),
+      ),
       binding: safeBinding,
       registration,
       pickerConfig: {
@@ -747,6 +1350,11 @@ export function registerPortalRoutes<
   app.get('/portal/api/drive/folders', async (c) => {
     const auth = await requirePortalSession(c);
     if (auth instanceof Response) return auth;
+    const binding = await getUserStorageBinding(c.get('kv'), auth.session.email);
+    const accessErr = checkPortalBindingAccess(auth.session, binding);
+    if (accessErr) {
+      return c.json({ error: accessErr }, 403);
+    }
     const folders = await listDriveFolders(auth.accessToken, fetchFn);
     return c.json({ folders });
   });
@@ -754,131 +1362,266 @@ export function registerPortalRoutes<
   app.get('/portal/api/drive/sheets', async (c) => {
     const auth = await requirePortalSession(c);
     if (auth instanceof Response) return auth;
+    const binding = await getUserStorageBinding(c.get('kv'), auth.session.email);
+    const accessErr = checkPortalBindingAccess(auth.session, binding);
+    if (accessErr) {
+      return c.json({ error: accessErr }, 403);
+    }
     const sheets = await listDriveSpreadsheets(auth.accessToken, fetchFn);
     return c.json({ sheets });
   });
 
   app.post('/portal/api/drive/create-vault', async (c) => {
-    const auth = await requirePortalSession(c);
+    const auth = await requirePortalSession(c, { verifyCsrf: true });
     if (auth instanceof Response) return auth;
     const kv = c.get('kv');
+    const ipHash = (await getClientIpHash(c)) ?? 'unknown';
+    const rl = await consumeRateLimitBucket(
+      kv,
+      `bw:rl:portal:${ipHash}:${auth.session.email}`,
+      20,
+      15 * 60,
+    );
+    if (!rl.allowed) {
+      c.header('Retry-After', String(rl.retryAfterSeconds));
+      return c.json({ error: 'Too many portal requests. Try again later.' }, 429);
+    }
 
-    const body = (await c.req.json().catch(() => ({}))) as {
-      folderId?: string;
-      folderName?: string;
-      sheetName?: string;
-    };
+    const rawBody = await readBoundedJson(c, BODY_LIMITS.AUTH_SMALL);
+    const parsed = PortalCreateVaultSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues[0]?.message ?? 'Invalid request payload' },
+        400,
+      );
+    }
+    const body = parsed.data;
+    const { keyring } = getPortalContext(c);
 
-    let targetFolderId = body.folderId?.trim() || undefined;
-    let targetFolderName: string | undefined;
+    const existing = await getUserStorageBinding(kv, auth.session.email);
+    const createAccessErr = checkPortalBindingAccess(auth.session, existing);
+    if (createAccessErr) {
+      await recordSecurityAudit({
+        kv,
+        event: 'OAUTH_SUB_MISMATCH',
+        subjectEmailOrId: auth.session.email,
+        deviceId: 'portal',
+        ipHash,
+        status: 'ALERT',
+        detail: isPendingLegacyOwnerVerification(existing)
+          ? 'create_vault_pending_owner_verify'
+          : 'create_vault_sub_mismatch',
+      });
+      return c.json({ error: createAccessErr }, 403);
+    }
+    const runCreateVault = async (priorBinding: UserStorageBinding | null) => {
+      if (priorBinding?.userId) {
+        if (!body.confirmNewVault || !body.masterPasswordHash) {
+          return c.json(
+            {
+              error:
+                'Account is already registered. Rebinding to a new Sheet requires confirmNewVault=true and valid masterPasswordHash.',
+            },
+            403,
+          );
+        }
+        const { user: existingUser, adapter: oldAdapter } =
+          await readActiveSheetUserWithFallback({
+            env: c.env,
+            kv,
+            keyring,
+            session: auth.session,
+            binding: priorBinding,
+            encKey: c.env.ENCRYPT_SHEET_AT_REST !== 'false' ? keyring : undefined,
+            fetchFn,
+          });
+        if (
+          !existingUser ||
+          existingUser.id !== priorBinding.userId ||
+          !(await verifyMasterPasswordServer(
+            body.masterPasswordHash,
+            existingUser.masterPasswordSalt,
+            existingUser.masterPasswordHash,
+          ))
+        ) {
+          await recordSecurityAudit({
+            kv,
+            storage: oldAdapter,
+            event: 'STORAGE_REBIND_FAILED',
+            subjectEmailOrId: auth.session.email,
+            deviceId: 'portal',
+            ipHash,
+            status: 'FAILURE',
+            detail: 'create_vault_pw_mismatch',
+          });
+          return c.json({ error: 'Invalid masterPasswordHash for storage rebind' }, 403);
+        }
+      }
 
-    if (targetFolderId) {
-      const folderMeta = await getDriveFileMetadata(
+      let targetFolderId = body.folderId || undefined;
+      let targetFolderName: string | undefined;
+
+      if (targetFolderId) {
+        const folderMeta = await getDriveFileMetadata(
+          auth.accessToken,
+          targetFolderId,
+          fetchFn,
+        );
+        targetFolderName = folderMeta.name;
+      } else if (body.folderName) {
+        const createdFolder = await createDriveFolder(
+          auth.accessToken,
+          body.folderName,
+          undefined,
+          fetchFn,
+        );
+        targetFolderId = createdFolder.id;
+        targetFolderName = createdFolder.name;
+      }
+
+      const sheetTitle = body.sheetName || 'Bitwarden_Vault';
+      const createdSheet = await createDriveSpreadsheet(
         auth.accessToken,
+        sheetTitle,
         targetFolderId,
         fetchFn,
       );
-      targetFolderName = folderMeta.name;
-    } else if (body.folderName?.trim()) {
-      const createdFolder = await createDriveFolder(
-        auth.accessToken,
-        body.folderName.trim(),
-        undefined,
-        fetchFn,
+
+      const refreshToken = await decryptAtRest(
+        keyring,
+        auth.session.encryptedRefreshToken,
+        oauthRefreshAad(auth.session.email),
+        'oauth-rt',
       );
-      targetFolderId = createdFolder.id;
-      targetFolderName = createdFolder.name;
-    }
+      const encKey =
+        c.env.ENCRYPT_SHEET_AT_REST !== 'false' ? keyring : undefined;
+      const oauth = await resolveUserOAuthCredentials(c.env, auth.session, keyring);
 
-    const sheetTitle = body.sheetName?.trim() || 'Bitwarden_Vault';
-    const createdSheet = await createDriveSpreadsheet(
-      auth.accessToken,
-      sheetTitle,
-      targetFolderId,
-      fetchFn,
-    );
+      const adapter = new GoogleSheetsBitwardenAdapter({
+        authMode: 'oauth-refresh',
+        oauthClientId: oauth.clientId,
+        oauthClientSecret: oauth.clientSecret,
+        refreshToken,
+        userEmail: auth.session.email,
+        spreadsheetId: createdSheet.id,
+        kv,
+        serverEncKey: encKey,
+        allowPlaintextDev: !encKey && c.env.ALLOW_UNENCRYPTED_SHEET_IN_DEV === 'true',
+        fetchImpl: fetchFn,
+      });
+      await adapter.ensureSchema();
 
-    const refreshToken = await decryptAtRest(
-      c.env.SERVER_ENC_KEY,
-      auth.session.encryptedRefreshToken,
-      oauthRefreshAad(auth.session.email),
-    );
-    const encKey =
-      c.env.ENCRYPT_SHEET_AT_REST !== 'false' ? c.env.SERVER_ENC_KEY : undefined;
-    const oauth = await resolveUserOAuthCredentials(c.env, auth.session);
+      if (priorBinding?.userId) {
+        await revokeAllUserSessions(kv, priorBinding.userId, { clearRemembered2fa: true });
+        await kv.delete(`bw:binding:uid:${priorBinding.userId}`);
+      }
 
-    const adapter = new GoogleSheetsBitwardenAdapter({
-      authMode: 'oauth-refresh',
-      oauthClientId: oauth.clientId,
-      oauthClientSecret: oauth.clientSecret,
-      refreshToken,
-      userEmail: auth.session.email,
-      spreadsheetId: createdSheet.id,
-      kv,
-      serverEncKey: encKey,
-      fetchImpl: fetchFn,
-    });
-    await adapter.ensureSchema();
+      const nowIso = new Date().toISOString();
+      const binding: UserStorageBinding = {
+        email: auth.session.email,
+        googleSub: priorBinding?.googleSub ?? auth.session.googleSub,
+        userId: undefined,
+        provider: 'google-oauth',
+        spreadsheetId: createdSheet.id,
+        spreadsheetName: createdSheet.name,
+        folderId: targetFolderId,
+        folderName: targetFolderName,
+        oauthClientId: auth.session.oauthClientId,
+        encryptedOAuthClientSecret: auth.session.encryptedOAuthClientSecret,
+        encryptedRefreshToken: auth.session.encryptedRefreshToken,
+        createdAt: priorBinding?.createdAt ?? nowIso,
+        updatedAt: nowIso,
+      };
+      await saveUserStorageBinding(kv, binding);
 
-    const existing = await getUserStorageBinding(kv, auth.session.email);
-    const nowIso = new Date().toISOString();
-    const binding: UserStorageBinding = {
-      email: auth.session.email,
-      userId: existing?.userId,
-      provider: 'google-oauth',
-      spreadsheetId: createdSheet.id,
-      spreadsheetName: createdSheet.name,
-      folderId: targetFolderId,
-      folderName: targetFolderName,
-      oauthClientId: auth.session.oauthClientId,
-      encryptedOAuthClientSecret: auth.session.encryptedOAuthClientSecret,
-      encryptedRefreshToken: auth.session.encryptedRefreshToken,
-      createdAt: existing?.createdAt ?? nowIso,
-      updatedAt: nowIso,
+      await recordSecurityAudit({
+        kv,
+        storage: adapter,
+        event: priorBinding?.userId ? 'STORAGE_BINDING_CHANGED' : 'STORAGE_BOUND',
+        subjectEmailOrId: auth.session.email,
+        deviceId: 'portal',
+        ipHash,
+        status: 'SUCCESS',
+        detail: `sheet:${createdSheet.id}`,
+      });
+
+      const registration = {
+        registered: false,
+        ...(await issueRegistrationCode(
+          kv,
+          keyring,
+          auth.session.email,
+          await getClientIpHash(c),
+        )),
+      };
+
+      return c.json({
+        ok: true,
+        binding: {
+          email: binding.email,
+          spreadsheetId: binding.spreadsheetId,
+          spreadsheetName: binding.spreadsheetName,
+          folderId: binding.folderId,
+          folderName: binding.folderName,
+        },
+        registration,
+      });
     };
-    await saveUserStorageBinding(kv, binding);
 
-    const registration = binding.userId
-      ? { registered: true, code: null, expiresAt: null }
-      : {
-          registered: false,
-          ...(await issueRegistrationCode(
-            kv,
-            c.env.SERVER_ENC_KEY,
-            auth.session.email,
-            await getClientIpHash(c),
-          )),
-        };
-
-    return c.json({
-      ok: true,
-      binding: {
-        email: binding.email,
-        spreadsheetId: binding.spreadsheetId,
-        spreadsheetName: binding.spreadsheetName,
-        folderId: binding.folderId,
-        folderName: binding.folderName,
-      },
-      registration,
-    });
+    if (existing?.userId) {
+      return withVaultWriteLock(
+        kv,
+        { userId: existing.userId, spreadsheetIds: [existing.spreadsheetId] },
+        async () => {
+          const freshExisting = await getUserStorageBinding(kv, auth.session.email);
+          const lockAccessErr = checkPortalBindingAccess(auth.session, freshExisting);
+          if (lockAccessErr) {
+            return c.json({ error: lockAccessErr }, 403);
+          }
+          return runCreateVault(freshExisting);
+        },
+        options.lockOptions,
+      );
+    }
+    return runCreateVault(existing);
   });
 
   app.post('/portal/api/drive/select-sheet', async (c) => {
-    const auth = await requirePortalSession(c);
+    const auth = await requirePortalSession(c, { verifyCsrf: true });
     if (auth instanceof Response) return auth;
     const kv = c.get('kv');
-
-    const body = (await c.req.json().catch(() => ({}))) as {
-      spreadsheetId?: string;
-    };
-    const spreadsheetId = body.spreadsheetId?.trim();
-    if (!spreadsheetId) {
-      return c.json({ error: 'spreadsheetId is required' }, 400);
+    const ipHash = (await getClientIpHash(c)) ?? 'unknown';
+    const rl = await consumeRateLimitBucket(
+      kv,
+      `bw:rl:portal:${ipHash}:${auth.session.email}`,
+      20,
+      15 * 60,
+    );
+    if (!rl.allowed) {
+      c.header('Retry-After', String(rl.retryAfterSeconds));
+      return c.json({ error: 'Too many portal requests. Try again later.' }, 429);
     }
+
+    const rawBody = await readBoundedJson(c, BODY_LIMITS.AUTH_SMALL);
+    const parsed = PortalSelectSheetSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        { error: parsed.error.issues[0]?.message ?? 'spreadsheetId is required' },
+        400,
+      );
+    }
+    const { spreadsheetId, masterPasswordHash } = parsed.data;
+    const { keyring } = getPortalContext(c);
 
     const meta = await getDriveFileMetadata(auth.accessToken, spreadsheetId, fetchFn);
     if (meta.mimeType !== DRIVE_SHEET_MIME) {
       return c.json({ error: 'Selected file is not a Google Spreadsheet' }, 400);
+    }
+    if (meta.trashed === true || meta.capabilities?.canEdit === false) {
+      return c.json(
+        { error: 'Selected Google Sheet is not writable with the connected OAuth credentials.' },
+        403,
+      );
     }
 
     let folderId: string | undefined;
@@ -897,15 +1640,32 @@ export function registerPortalRoutes<
       }
     }
 
+    const initialExisting = await getUserStorageBinding(kv, auth.session.email);
+    const selectAccessErr = checkPortalBindingAccess(auth.session, initialExisting);
+    if (selectAccessErr) {
+      await recordSecurityAudit({
+        kv,
+        event: 'OAUTH_SUB_MISMATCH',
+        subjectEmailOrId: auth.session.email,
+        deviceId: 'portal',
+        ipHash,
+        status: 'ALERT',
+        detail: isPendingLegacyOwnerVerification(initialExisting)
+          ? 'select_sheet_pending_owner_verify'
+          : 'select_sheet_sub_mismatch',
+      });
+      return c.json({ error: selectAccessErr }, 403);
+    }
+
+    const encKey =
+      c.env.ENCRYPT_SHEET_AT_REST !== 'false' ? keyring : undefined;
+    const oauth = await resolveUserOAuthCredentials(c.env, auth.session, keyring);
     const refreshToken = await decryptAtRest(
-      c.env.SERVER_ENC_KEY,
+      keyring,
       auth.session.encryptedRefreshToken,
       oauthRefreshAad(auth.session.email),
+      'oauth-rt',
     );
-    const encKey =
-      c.env.ENCRYPT_SHEET_AT_REST !== 'false' ? c.env.SERVER_ENC_KEY : undefined;
-    const oauth = await resolveUserOAuthCredentials(c.env, auth.session);
-
     const adapter = new GoogleSheetsBitwardenAdapter({
       authMode: 'oauth-refresh',
       oauthClientId: oauth.clientId,
@@ -915,61 +1675,248 @@ export function registerPortalRoutes<
       spreadsheetId: meta.id,
       kv,
       serverEncKey: encKey,
+      allowPlaintextDev: !encKey && c.env.ALLOW_UNENCRYPTED_SHEET_IN_DEV === 'true',
       fetchImpl: fetchFn,
     });
-    await adapter.ensureSchema();
-    const existingUser = await adapter.getUserByEmail(auth.session.email);
 
-    const existing = await getUserStorageBinding(kv, auth.session.email);
-    const nowIso = new Date().toISOString();
-    const binding: UserStorageBinding = {
-      email: auth.session.email,
-      userId: existingUser?.id ?? existing?.userId,
-      provider: 'google-oauth',
-      spreadsheetId: meta.id,
-      spreadsheetName: meta.name,
-      folderId,
-      folderName,
-      oauthClientId: auth.session.oauthClientId,
-      encryptedOAuthClientSecret: auth.session.encryptedOAuthClientSecret,
-      encryptedRefreshToken: auth.session.encryptedRefreshToken,
-      createdAt: existing?.createdAt ?? nowIso,
-      updatedAt: nowIso,
-    };
-    await saveUserStorageBinding(kv, binding);
+    const runSelectSheet = async (existing: UserStorageBinding | null) => {
+      const isRebindToDifferentSheet =
+        Boolean(existing?.userId) && existing!.spreadsheetId !== meta.id;
+      const isOAuthSwitchOnSameRegisteredSheet =
+        Boolean(existing?.userId) &&
+        existing!.spreadsheetId === meta.id &&
+        (existing!.oauthClientId ?? '') !== (auth.session.oauthClientId ?? '');
 
-    const registration = binding.userId
-      ? { registered: true, code: null, expiresAt: null }
-      : {
-          registered: false,
-          ...(await issueRegistrationCode(
+      if (isRebindToDifferentSheet || isOAuthSwitchOnSameRegisteredSheet) {
+        if (!masterPasswordHash) {
+          return c.json(
+            {
+              error:
+                'Rebinding a registered account or switching OAuth client requires masterPasswordHash verification.',
+            },
+            403,
+          );
+        }
+
+        const { user: currentUser, adapter: currentAdapter } =
+          await readActiveSheetUserWithFallback({
+            env: c.env,
             kv,
-            c.env.SERVER_ENC_KEY,
-            auth.session.email,
-            await getClientIpHash(c),
-          )),
-        };
+            keyring,
+            session: auth.session,
+            binding: existing!,
+            encKey,
+            fetchFn,
+          });
+        if (
+          !currentUser ||
+          currentUser.id !== existing!.userId ||
+          !(await verifyMasterPasswordServer(
+            masterPasswordHash,
+            currentUser.masterPasswordSalt,
+            currentUser.masterPasswordHash,
+          ))
+        ) {
+          await recordSecurityAudit({
+            kv,
+            storage: currentAdapter,
+            event: 'STORAGE_REBIND_FAILED',
+            subjectEmailOrId: auth.session.email,
+            deviceId: 'portal',
+            ipHash,
+            status: 'FAILURE',
+            detail: 'current_sheet_pw_mismatch',
+          });
+          return c.json(
+            {
+              error:
+                'Current Sheet Master Password verification failed; rebind rejected.',
+            },
+            403,
+          );
+        }
 
-    return c.json({
-      ok: true,
-      binding: {
-        email: binding.email,
-        spreadsheetId: binding.spreadsheetId,
-        spreadsheetName: binding.spreadsheetName,
-        folderId: binding.folderId,
-        folderName: binding.folderName,
-      },
-      registration,
-    });
+        if (isRebindToDifferentSheet) {
+          await adapter.ensureSchema();
+          const targetUser = await adapter.getUserByEmail(auth.session.email);
+          if (
+            !targetUser ||
+            targetUser.id !== existing!.userId ||
+            targetUser.email.trim().toLowerCase() !== auth.session.email
+          ) {
+            await recordSecurityAudit({
+              kv,
+              storage: currentAdapter,
+              event: 'STORAGE_REBIND_FAILED',
+              subjectEmailOrId: auth.session.email,
+              deviceId: 'portal',
+              ipHash,
+              status: 'FAILURE',
+              detail: 'target_sheet_identity_mismatch',
+            });
+            return c.json(
+              {
+                error:
+                  'Target Sheet user identity does not match the registered vault owner.',
+              },
+              403,
+            );
+          }
+
+          const [currentFolders, targetFolders, currentCiphers, targetCiphers] =
+            await Promise.all([
+              currentAdapter.listFolders(existing!.userId!),
+              adapter.listFolders(existing!.userId!),
+              currentAdapter.listCiphers(existing!.userId!),
+              adapter.listCiphers(existing!.userId!),
+            ]);
+
+          const vaultParityOk = assertTargetVaultParity(
+            currentFolders,
+            targetFolders,
+            currentCiphers,
+            targetCiphers,
+          );
+
+          if (
+            (targetUser.authGeneration ?? 1) < (currentUser.authGeneration ?? 1) ||
+            targetUser.securityStamp !== currentUser.securityStamp ||
+            targetUser.masterPasswordHash !== currentUser.masterPasswordHash ||
+            targetUser.revisionDate < currentUser.revisionDate ||
+            !vaultParityOk
+          ) {
+            await recordSecurityAudit({
+              kv,
+              storage: currentAdapter,
+              event: 'STORAGE_REBIND_STALE_REJECTED',
+              subjectEmailOrId: auth.session.email,
+              deviceId: 'portal',
+              ipHash,
+              status: 'ALERT',
+              detail: `target:${meta.id}`,
+            });
+            return c.json(
+              {
+                error:
+                  'Target Sheet is missing folders/ciphers or has older versions than the active Sheet.',
+              },
+              409,
+            );
+          }
+        }
+      }
+
+      await adapter.ensureSchema();
+      const hasWriteAccess = await canWriteSheetWithToken(auth.accessToken, meta.id, fetchFn);
+      if (!hasWriteAccess) {
+        return c.json(
+          { error: 'Selected Google Sheet is not writable with the connected OAuth credentials.' },
+          403,
+        );
+      }
+
+      if (
+        (existing?.userId && existing.spreadsheetId !== meta.id) ||
+        (existing?.userId &&
+          existing.spreadsheetId === meta.id &&
+          (existing.oauthClientId ?? '') !== (auth.session.oauthClientId ?? ''))
+      ) {
+        await revokeAllUserSessions(kv, existing.userId, { clearRemembered2fa: true });
+      }
+      const targetUser = await adapter.getUserByEmail(auth.session.email);
+      const resolvedUserId = targetUser?.id ?? existing?.userId;
+      const nowIso = new Date().toISOString();
+      const binding: UserStorageBinding = {
+        email: auth.session.email,
+        googleSub: existing?.googleSub ?? auth.session.googleSub,
+        userId: resolvedUserId,
+        provider: 'google-oauth',
+        spreadsheetId: meta.id,
+        spreadsheetName: meta.name,
+        folderId,
+        folderName,
+        oauthClientId: auth.session.oauthClientId,
+        encryptedOAuthClientSecret: auth.session.encryptedOAuthClientSecret,
+        encryptedRefreshToken: auth.session.encryptedRefreshToken,
+        createdAt: existing?.createdAt ?? nowIso,
+        updatedAt: nowIso,
+      };
+      await saveUserStorageBinding(kv, binding);
+      await clearAllPortalAccessTokenCaches(kv, auth.session.email);
+
+      await recordSecurityAudit({
+        kv,
+        storage: adapter,
+        event: isRebindToDifferentSheet ? 'STORAGE_BINDING_CHANGED' : 'STORAGE_BOUND',
+        subjectEmailOrId: auth.session.email,
+        deviceId: 'portal',
+        ipHash,
+        status: 'SUCCESS',
+        detail: `sheet:${meta.id}`,
+      });
+
+      const registration = binding.userId
+        ? { registered: true, code: null, expiresAt: null }
+        : {
+            registered: false,
+            ...(await issueRegistrationCode(
+              kv,
+              keyring,
+              auth.session.email,
+              await getClientIpHash(c),
+            )),
+          };
+
+      return c.json({
+        ok: true,
+        binding: {
+          email: binding.email,
+          spreadsheetId: binding.spreadsheetId,
+          spreadsheetName: binding.spreadsheetName,
+          folderId: binding.folderId,
+          folderName: binding.folderName,
+        },
+        registration,
+      });
+    };
+
+    if (initialExisting?.userId) {
+      return withVaultWriteLock(
+        kv,
+        {
+          userId: initialExisting.userId,
+          spreadsheetIds: [initialExisting.spreadsheetId, meta.id],
+        },
+        async () => {
+          const freshExisting = await getUserStorageBinding(kv, auth.session.email);
+          const lockAccessErr = checkPortalBindingAccess(auth.session, freshExisting);
+          if (lockAccessErr) {
+            return c.json({ error: lockAccessErr }, 403);
+          }
+          return runSelectSheet(freshExisting);
+        },
+        options.lockOptions,
+      );
+    }
+    return withVaultWriteLock(
+      kv,
+      { spreadsheetIds: [initialExisting?.spreadsheetId, meta.id] },
+      async () => runSelectSheet(await getUserStorageBinding(kv, auth.session.email)),
+      options.lockOptions,
+    );
   });
 
   app.post('/portal/api/registration-code', async (c) => {
-    const auth = await requirePortalSession(c);
+    const auth = await requirePortalSession(c, { verifyCsrf: true });
     if (auth instanceof Response) return auth;
     const kv = c.get('kv');
     const binding = await getUserStorageBinding(kv, auth.session.email);
     if (!binding) {
       return c.json({ error: 'Connect a Google Sheet first.' }, 400);
+    }
+    const accessErr = checkPortalBindingAccess(auth.session, binding);
+    if (accessErr) {
+      return c.json({ error: accessErr }, 403);
     }
     if (binding.userId) {
       return c.json(
@@ -977,9 +1924,10 @@ export function registerPortalRoutes<
         409,
       );
     }
+    const { keyring } = getPortalContext(c);
     const reg = await issueRegistrationCode(
       kv,
-      c.env.SERVER_ENC_KEY,
+      keyring,
       auth.session.email,
       await getClientIpHash(c),
     );
@@ -1001,33 +1949,22 @@ export function registerPortalRoutes<
     if (!binding) {
       return c.json({ error: 'Connect a Google Sheet first.' }, 400);
     }
-
-    const encryptedRt = binding.encryptedRefreshToken ?? auth.session.encryptedRefreshToken;
-    const refreshToken = await decryptAtRest(
-      c.env.SERVER_ENC_KEY,
-      encryptedRt,
-      oauthRefreshAad(auth.session.email),
-    );
+    const hintAccessErr = checkPortalBindingAccess(auth.session, binding);
+    if (hintAccessErr) {
+      return c.json({ error: hintAccessErr }, 403);
+    }
+    const { keyring } = getPortalContext(c);
     const encKey =
-      c.env.ENCRYPT_SHEET_AT_REST !== 'false' ? c.env.SERVER_ENC_KEY : undefined;
-    const oauth = await resolveUserOAuthCredentials(
-      c.env,
-      binding.oauthClientId ? binding : auth.session,
-    );
-
-    const adapter = new GoogleSheetsBitwardenAdapter({
-      authMode: 'oauth-refresh',
-      oauthClientId: oauth.clientId,
-      oauthClientSecret: oauth.clientSecret,
-      refreshToken,
-      userEmail: auth.session.email,
-      spreadsheetId: binding.spreadsheetId,
+      c.env.ENCRYPT_SHEET_AT_REST !== 'false' ? keyring : undefined;
+    const { user } = await readActiveSheetUserWithFallback({
+      env: c.env,
       kv,
-      serverEncKey: encKey,
-      fetchImpl: fetchFn,
+      keyring,
+      session: auth.session,
+      binding,
+      encKey,
+      fetchFn,
     });
-    await adapter.ensureSchema();
-    const user = await adapter.getUserByEmail(auth.session.email);
 
     c.header('Cache-Control', 'no-store');
     return c.json({
@@ -1036,47 +1973,294 @@ export function registerPortalRoutes<
     });
   });
 
-  app.post('/portal/api/disconnect', async (c) => {
-    const cookies = parseCookieHeader(c.req.header('Cookie'));
-    const sid = cookies[PORTAL_COOKIE_NAME];
+  app.get('/portal/api/owner/kdf', async (c) => {
+    const auth = await requirePortalSession(c);
+    if (auth instanceof Response) return auth;
     const kv = c.get('kv');
-    if (sid) {
-      const raw = await kv.get(`bw:portal:sid:${sid}`);
-      if (raw) {
-        const session = JSON.parse(raw) as PortalSessionRecord;
-        const binding = await getUserStorageBinding(kv, session.email);
-        try {
-          const rt = await decryptAtRest(
-            c.env.SERVER_ENC_KEY,
-            session.encryptedRefreshToken,
-            oauthRefreshAad(session.email),
-          );
-          await revokeGoogleToken(rt, fetchFn);
-        } catch {
-          // ignore revoke failures
-        }
-        await kv.delete(`bw:binding:email:${session.email}`);
-        if (binding?.userId) {
-          await kv.delete(`bw:binding:uid:${binding.userId}`);
-        }
-        await kv.delete(`bw:google:at:${session.email}`);
-        await deleteRegistrationCode(kv, session.email);
-      }
-      await kv.delete(`bw:portal:sid:${sid}`);
+    const ipHash = (await getClientIpHash(c)) ?? 'unknown';
+    const rl = await consumeRateLimitBucket(
+      kv,
+      `bw:rl:portal:${ipHash}:${auth.session.email}`,
+      30,
+      15 * 60,
+    );
+    if (!rl.allowed) {
+      c.header('Retry-After', String(rl.retryAfterSeconds));
+      return c.json({ error: 'Too many portal requests. Try again later.' }, 429);
     }
-    const reqUrl = new URL(c.req.url);
-    c.header('Set-Cookie', buildCookieHeader('', 0, reqUrl.protocol === 'https:'));
-    return c.json({ ok: true });
+
+    const binding = await getUserStorageBinding(kv, auth.session.email);
+    if (!binding || !binding.userId) {
+      return c.json({ error: 'No registered vault binding found.' }, 404);
+    }
+    if (
+      binding.googleSub &&
+      (!auth.session.googleSub ||
+        !constantTimeEqualStrings(binding.googleSub, auth.session.googleSub))
+    ) {
+      return c.json({ error: 'Google account identity (sub) mismatch.' }, 403);
+    }
+
+    const { keyring } = getPortalContext(c);
+    const encKey = c.env.ENCRYPT_SHEET_AT_REST !== 'false' ? keyring : undefined;
+    const { user: currentUser } = await readActiveSheetUserWithFallback({
+      env: c.env,
+      kv,
+      keyring,
+      session: auth.session,
+      binding,
+      encKey,
+      fetchFn,
+    });
+    if (!currentUser || currentUser.id !== binding.userId) {
+      return c.json({ error: 'Vault user record not found.' }, 404);
+    }
+
+    c.header('Cache-Control', 'no-store');
+    return c.json({
+      kdf: currentUser.kdf,
+      kdfIterations: currentUser.kdfIterations,
+      kdfMemory: currentUser.kdfMemory,
+      kdfParallelism: currentUser.kdfParallelism,
+      kdfSettings: {
+        kdfType: currentUser.kdf,
+        iterations: currentUser.kdfIterations,
+        memory: currentUser.kdfMemory,
+        parallelism: currentUser.kdfParallelism,
+      },
+    });
+  });
+
+  app.post('/portal/api/owner/verify', async (c) => {
+    const auth = await requirePortalSession(c, { verifyCsrf: true });
+    if (auth instanceof Response) return auth;
+    if (!auth.session.googleSub) {
+      return c.json({ error: 'Missing Google account identity (sub) in session.' }, 400);
+    }
+
+    const kv = c.get('kv');
+    const ipHash = (await getClientIpHash(c)) ?? 'unknown';
+    const rl = await consumeRateLimitBucket(
+      kv,
+      `bw:rl:portal:${ipHash}:${auth.session.email}`,
+      15,
+      15 * 60,
+    );
+    if (!rl.allowed) {
+      c.header('Retry-After', String(rl.retryAfterSeconds));
+      return c.json({ error: 'Too many portal requests. Try again later.' }, 429);
+    }
+
+    const rawBody = await readBoundedJson(c, BODY_LIMITS.AUTH_SMALL);
+    const parsed = PortalVerifyOwnerSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json({ error: 'masterPasswordHash is required.' }, 400);
+    }
+
+    const existing = await getUserStorageBinding(kv, auth.session.email);
+    if (!existing || !existing.userId) {
+      return c.json({ error: 'No registered vault binding found.' }, 400);
+    }
+    if (existing.googleSub && !constantTimeEqualStrings(existing.googleSub, auth.session.googleSub)) {
+      return c.json({ error: 'Google account identity (sub) mismatch.' }, 403);
+    }
+
+    const subOwner = await kv.get(`bw:binding:sub:${auth.session.googleSub}`);
+    if (subOwner && subOwner.trim().toLowerCase() !== auth.session.email) {
+      return c.json(
+        { error: 'This Google account is already linked to a different email binding.' },
+        403,
+      );
+    }
+
+    const { keyring } = getPortalContext(c);
+    const encKey = c.env.ENCRYPT_SHEET_AT_REST !== 'false' ? keyring : undefined;
+
+    return withVaultWriteLock(
+      kv,
+      { userId: existing.userId, spreadsheetIds: [existing.spreadsheetId] },
+      async () => {
+        const freshBinding = await getUserStorageBinding(kv, auth.session.email);
+        if (!freshBinding || !freshBinding.userId) {
+          return c.json({ error: 'No registered vault binding found.' }, 400);
+        }
+        if (
+          freshBinding.googleSub &&
+          (!auth.session.googleSub ||
+            !constantTimeEqualStrings(freshBinding.googleSub, auth.session.googleSub))
+        ) {
+          return c.json({ error: 'Google account identity (sub) mismatch.' }, 403);
+        }
+
+        const { user: currentUser, adapter: currentAdapter } =
+          await readActiveSheetUserWithFallback({
+            env: c.env,
+            kv,
+            keyring,
+            session: auth.session,
+            binding: freshBinding,
+            encKey,
+            fetchFn,
+          });
+        if (
+          !currentUser ||
+          currentUser.id !== freshBinding.userId ||
+          !(await verifyMasterPasswordServer(
+            parsed.data.masterPasswordHash,
+            currentUser.masterPasswordSalt,
+            currentUser.masterPasswordHash,
+          ))
+        ) {
+          await recordSecurityAudit({
+            kv,
+            storage: currentAdapter,
+            event: 'OWNER_VERIFY_FAILED',
+            subjectEmailOrId: auth.session.email,
+            deviceId: 'portal',
+            ipHash,
+            status: 'FAILURE',
+          });
+          return c.json({ error: 'Invalid Master Password.' }, 403);
+        }
+
+        const hasWriteAccess = await canWriteSheetWithToken(
+          auth.accessToken,
+          freshBinding.spreadsheetId,
+          fetchFn,
+        );
+
+        await saveUserStorageBinding(kv, {
+          ...freshBinding,
+          googleSub: auth.session.googleSub,
+          ...(hasWriteAccess
+            ? {
+                oauthClientId: auth.session.oauthClientId,
+                encryptedOAuthClientSecret: auth.session.encryptedOAuthClientSecret,
+                encryptedRefreshToken: auth.session.encryptedRefreshToken,
+              }
+            : {}),
+          updatedAt: new Date().toISOString(),
+        });
+        if (hasWriteAccess) {
+          await clearAllPortalAccessTokenCaches(kv, auth.session.email);
+        }
+
+        await recordSecurityAudit({
+          kv,
+          storage: currentAdapter,
+          event: 'OWNER_SUB_UPGRADED',
+          subjectEmailOrId: auth.session.email,
+          deviceId: 'portal',
+          ipHash,
+          status: 'SUCCESS',
+          detail: `oauthUpdated:${hasWriteAccess}`,
+        });
+
+        return c.json({ ok: true, oauthUpdated: hasWriteAccess });
+      },
+      options.lockOptions,
+    );
+  });
+
+  app.post('/portal/api/disconnect', async (c) => {
+    const found = await readPortalSession(c);
+    if (!found) {
+      return c.json({ error: 'Not authenticated' }, 401);
+    }
+    const { sid, session } = found;
+    const providedCsrf = c.req.header('X-Portal-CSRF')?.trim() ?? '';
+    if (!providedCsrf || !constantTimeEqualStrings(providedCsrf, session.csrfToken)) {
+      return c.json({ error: 'Invalid or missing CSRF token' }, 403);
+    }
+
+    const rawBody = await readBoundedJson(c, BODY_LIMITS.AUTH_SMALL).catch((err) => {
+      if (err instanceof InvalidJsonPayloadError) return {};
+      throw err;
+    });
+    const parsed = PortalDisconnectSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json({ error: 'Invalid disconnect payload' }, 400);
+    }
+
+    const kv = c.get('kv');
+    const binding = await getUserStorageBinding(kv, session.email);
+    const performDisconnect = async (freshBinding: UserStorageBinding | null) => {
+      const disconnectAccessErr = checkPortalBindingAccess(session, freshBinding);
+      if (disconnectAccessErr) {
+        return c.json({ error: disconnectAccessErr }, 403);
+      }
+      if (freshBinding && parsed.data.confirm !== true) {
+        return c.json(
+          {
+            error:
+              'Disconnect requires explicit confirmation ({ confirm: true }). Your Google Sheet stays on Drive, but server tokens and active sessions will be wiped.',
+          },
+          400,
+        );
+      }
+
+      const { keyring, isHttps, cookieNames } = getPortalContext(c);
+      try {
+        const rt = await decryptAtRest(
+          keyring,
+          session.encryptedRefreshToken,
+          oauthRefreshAad(session.email),
+          'oauth-rt',
+        );
+        await revokeGoogleToken(rt, fetchFn);
+      } catch {
+        // ignore revoke failures
+      }
+      await kv.delete(`bw:binding:email:${session.email}`);
+      if (freshBinding?.googleSub) {
+        await kv.delete(`bw:binding:sub:${freshBinding.googleSub}`);
+      }
+      if (freshBinding?.userId) {
+        await revokeAllUserSessions(kv, freshBinding.userId, { clearRemembered2fa: true });
+        await kv.delete(`bw:binding:uid:${freshBinding.userId}`);
+      }
+      await clearAllPortalAccessTokenCaches(kv, session.email);
+      await deleteRegistrationCode(kv, session.email);
+      await kv.delete(`bw:portal:sid:${sid}`);
+
+      await recordSecurityAudit({
+        kv,
+        event: 'OAUTH_DISCONNECTED',
+        subjectEmailOrId: session.email,
+        deviceId: 'portal',
+        ipHash: (await getClientIpHash(c)) ?? 'unknown',
+        status: 'SUCCESS',
+      });
+
+      appendSetCookie(c, buildCookieHeader(cookieNames.sid, '', 0, isHttps));
+      return c.json({ ok: true });
+    };
+
+    if (binding?.userId || binding?.spreadsheetId) {
+      return withVaultWriteLock(
+        kv,
+        { userId: binding.userId, spreadsheetIds: [binding.spreadsheetId] },
+        async () => {
+          const freshBinding = await getUserStorageBinding(kv, session.email);
+          return performDisconnect(freshBinding);
+        },
+        options.lockOptions,
+      );
+    }
+    return performDisconnect(binding);
   });
 
   app.post('/portal/api/logout', async (c) => {
-    const cookies = parseCookieHeader(c.req.header('Cookie'));
-    const sid = cookies[PORTAL_COOKIE_NAME];
-    if (sid) {
-      await c.get('kv').delete(`bw:portal:sid:${sid}`);
+    const found = await readPortalSession(c);
+    if (found) {
+      const providedCsrf = c.req.header('X-Portal-CSRF')?.trim() ?? '';
+      if (!providedCsrf || !constantTimeEqualStrings(providedCsrf, found.session.csrfToken)) {
+        return c.json({ error: 'Invalid or missing CSRF token' }, 403);
+      }
+      await c.get('kv').delete(`bw:portal:sid:${found.sid}`);
     }
-    const reqUrl = new URL(c.req.url);
-    c.header('Set-Cookie', buildCookieHeader('', 0, reqUrl.protocol === 'https:'));
+    const { isHttps, cookieNames } = getPortalContext(c);
+    appendSetCookie(c, buildCookieHeader(cookieNames.sid, '', 0, isHttps));
     return c.json({ ok: true });
   });
 }

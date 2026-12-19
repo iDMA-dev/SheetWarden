@@ -1,3 +1,24 @@
+export interface RateLimitStateResult {
+  count: number;
+  resetAt: number;
+}
+
+export interface SecurityAuditChainInput {
+  timestamp: string;
+  event: string;
+  subjectHash: string;
+  deviceId: string;
+  ipHash: string;
+  status: 'SUCCESS' | 'FAILURE' | 'ALERT';
+  detail?: string;
+}
+
+export interface SecurityAuditChainRecord extends SecurityAuditChainInput {
+  id: number;
+  prevHash: string;
+  entryHash: string;
+}
+
 export interface KVStore {
   get(key: string): Promise<string | null>;
   put(
@@ -7,13 +28,34 @@ export interface KVStore {
   ): Promise<void>;
   delete(key: string): Promise<void>;
   list?(options?: { prefix?: string }): Promise<{ keys: Array<{ name: string }> }>;
+  putIfAbsent(
+    key: string,
+    value: string,
+    options?: { expirationTtl?: number },
+  ): Promise<boolean>;
+  compareAndSwap(
+    key: string,
+    expectedValue: string,
+    nextValue: string | null,
+    options?: { expirationTtl?: number },
+  ): Promise<boolean>;
+  consumeOnce(key: string): Promise<string | null>;
+  incrementRateLimit(
+    key: string,
+    windowSeconds: number,
+    nowMs?: number,
+  ): Promise<RateLimitStateResult>;
+  getRateLimit(key: string, nowMs?: number): Promise<RateLimitStateResult | null>;
+  resetRateLimit(key: string): Promise<void>;
+  appendAuditChain?(entry: SecurityAuditChainInput): Promise<void>;
+  listAuditChain?(limit?: number): Promise<SecurityAuditChainRecord[]>;
 }
 
 export interface D1PreparedStatementLike {
   bind(...values: unknown[]): D1PreparedStatementLike;
   first<T = Record<string, unknown>>(colName?: string): Promise<T | null>;
   all<T = Record<string, unknown>>(): Promise<{ results: T[] }>;
-  run(): Promise<unknown>;
+  run(): Promise<{ meta?: { changes?: number } } | unknown>;
 }
 
 export interface D1DatabaseLike {
@@ -25,9 +67,17 @@ export interface BitwardenWorkerEnv {
   BW_KV?: KVStore;
   JWT_SECRET: string;
   SERVER_ENC_KEY: string;
+  SERVER_ENC_KEY_ID?: string;
+  SERVER_ENC_KEY_PREVIOUS?: string;
   STORAGE_MODE?: string;
   ENCRYPT_SHEET_AT_REST?: string;
+  ALLOW_UNENCRYPTED_SHEET_IN_DEV?: string;
+  ALLOW_INSECURE_HTTP?: string;
+  ALLOW_SAME_IP_REGISTRATION?: string;
+  MAINTENANCE_READ_ONLY?: string;
+  PUBLIC_BASE_URL?: string;
   BACKUP_SERVER_URL?: string;
+  ALLOWED_BW_ORIGINS?: string;
   ALLOWED_EMAILS?: string;
   ALLOWED_EMAIL?: string;
   GOOGLE_OAUTH_CLIENT_ID?: string;
@@ -41,6 +91,7 @@ export interface BitwardenWorkerEnv {
 
 export interface UserStorageBinding {
   email: string;
+  googleSub?: string;
   userId?: string;
   provider: 'google-oauth' | 'service-account';
   spreadsheetId: string;
@@ -57,6 +108,8 @@ export interface UserStorageBinding {
 export interface PortalSessionRecord {
   sessionId: string;
   email: string;
+  googleSub?: string;
+  csrfToken: string;
   oauthClientId?: string;
   encryptedOAuthClientSecret?: string;
   encryptedRefreshToken: string;
@@ -66,9 +119,12 @@ export interface PortalSessionRecord {
 
 export interface OAuthStateRecord {
   mode: 'server' | 'byo';
+  browserBindingHash: string;
+  encryptedCodeVerifier: string;
   oauthClientId?: string;
   encryptedOAuthClientSecret?: string;
   createdAt: number;
+  expiresAt: number;
 }
 
 export interface RegistrationCodeRecord {
@@ -105,6 +161,7 @@ export interface BwUserRecord {
   kdfMemory: number | null;
   kdfParallelism: number | null;
   securityStamp: string;
+  authGeneration?: number;
   revisionDate: number; // epoch ms
   twoFactorEnabled: boolean;
   encryptedTotpSecret?: string;
@@ -149,10 +206,21 @@ export interface BwDeviceRecord {
   deviceName: string;
   deviceType: number;
   userId: string;
+  securityStamp: string;
+  authGeneration: number;
+  tokenFamilyId: string;
   refreshTokenHash: string;
+  previousRefreshTokenHash?: string;
   createdAt: number;
   lastUsedAt: number;
+  expiresAt: number;
   revoked: boolean;
+}
+
+export interface RefreshTokenIndexRecord {
+  userId: string;
+  deviceIdentifier: string;
+  tokenFamilyId: string;
 }
 
 export interface BwAuditEntry {
