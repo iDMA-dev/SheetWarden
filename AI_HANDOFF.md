@@ -10,16 +10,21 @@ Tài liệu này giúp chủ dự án hoặc bất kỳ AI assistant nào (Antig
 
 - **Repository:** `https://github.com/iDMA-dev/SheetWarden.git`
 - **Branch:** `main`
-- **Code commit mới nhất trước tài liệu bàn giao:** `4b33b70` (`security: comprehensive hardening, D1 locking, safe import retry, and BYO OAuth recovery`)
+- **Code commit mới nhất trước tài liệu bàn giao:** `c67e25f` (`security(perf): harden audit/session/binding isolation and optimize KDF, crypto, and D1/Sheets`)
 - **Phạm vi production:** `apps/bitwarden-worker` (domain production: `pass.idma.dev`)
 - **Track thử nghiệm (ngoài phạm vi release production):** `apps/worker` (2SKD), `packages/vault-client`, `packages/shared-types`
-- **Baseline đã kiểm chứng tại commit `4b33b70`:**
+- **Baseline đã kiểm chứng tại commit `c67e25f`:**
   - `npm run typecheck`: **pass** cả 5 workspaces (`crypto-core`, `shared-types`, `vault-client`, `bitwarden-worker`, `worker`)
-  - `npm test`: **9/9 test files, 51/51 tests pass** (~10s, gồm suite SQLite D1 thật `apps/bitwarden-worker/tests/d1-real-sqlite.test.ts` 14 tests)
-  - `npm run dry-run`: **pass** (`1227.12 KiB / gzip: 221.27 KiB`)
-  - `npm run build:portal-kdf -w @hugo-pass/bitwarden-worker && git diff --exit-code apps/bitwarden-worker/src/portal/kdf-bundle.ts`: **pass** (không lệch)
-  - Secret scan theo regex CI (`.github/workflows/ci.yml`): **pass** (92 files sạch, không có file local/secret bị track)
-  - CLI migration (`node apps/bitwarden-worker/scripts/migrate-sheet-encryption.mjs --help`): đã bundle chạy trực tiếp bằng Node `>= 22`
+  - `npm test`: **9/9 test files, 53/53 tests pass** (~10.8s, gồm suite SQLite D1 thật `apps/bitwarden-worker/tests/d1-real-sqlite.test.ts` 16 tests)
+  - `npm run dry-run`: **pass** (`1273.95 KiB / gzip: 229.66 KiB`)
+  - `npm run build:portal-kdf -w @hugo-pass/bitwarden-worker` (2 lần liên tiếp deterministic) + `git diff --exit-code apps/bitwarden-worker/src/portal/kdf-bundle.ts`: **pass** (không lệch)
+  - `npm run build:cli -w @hugo-pass/bitwarden-worker` (`824.6kb`) + `node apps/bitwarden-worker/scripts/migrate-sheet-encryption.mjs --help` + `node --check apps/bitwarden-worker/scripts/setup-2fa.mjs`: **pass**
+  - Benchmark local 500 cipher decrypt (`parseServerKeyring` + `encryptAtRest` + `decryptAtRest`, batch 40): **5.03 ms** (so với baseline trước tối ưu **20.53 ms**, nhanh hơn **~4.1×**)
+  - Secret scan theo regex CI (`.github/workflows/ci.yml`): **pass** (95 files sạch, không có file local/secret bị track)
+- **Trạng thái production (`pass.idma.dev`, cập nhật 2026-12-22):**
+  - Đã áp dụng sạch cả 3 D1 migrations (`0001_init.sql`, `0002_security_state.sql`, `0003_audit_chain_hardening.sql`) lên database remote `sheetwarden-db` (`No migrations to apply!`, dữ liệu `kv_store` hiện có được giữ nguyên).
+  - Đã deploy Worker `sheetwarden` bằng cấu hình local (`wrangler.local.toml`) với `compatibility_date = "2026-04-01"`, `[observability]` (logs + traces enabled), `[placement] mode = "smart"`, và `PUBLIC_BASE_URL = "https://pass.idma.dev"`.
+  - Smoke check live trên `https://pass.idma.dev`: `GET /health` (`HTTP/2 200`, `X-Frame-Options: DENY`, strict CSP), `GET /` (`HTTP/2 200`, CSP có `worker-src 'self'` và không có `unsafe-inline`, `X-Frame-Options: DENY`), `GET /portal/assets/kdf.js` (`HTTP/2 200`), `GET /api/config` (`HTTP/2 200`, `vault: https://pass.idma.dev`).
 
 ---
 
@@ -55,12 +60,12 @@ Tài liệu này giúp chủ dự án hoặc bất kỳ AI assistant nào (Antig
 |---|---|---|
 | Entrypoint & Worker API | `apps/bitwarden-worker/src/app.ts`, `src/index.ts`, `src/types.ts` | Bitwarden-compatible API, `MAINTENANCE_READ_ONLY`, decoupled `bw:rev:*`, chunked idempotent `/api/ciphers/import` |
 | Web Portal & OAuth | `apps/bitwarden-worker/src/portal/routes.ts`, `ui.ts`, `assets.ts` | Browser-bound Google OAuth + PKCE, `googleSub` pinning, write-verified reconnect, pending-sub lockdown, `readActiveSheetUserWithFallback` |
-| Browser KDF | `apps/bitwarden-worker/src/portal/kdf-browser.ts` → `kdf-bundle.ts` | Tính `masterPasswordHash` Argon2id & PBKDF2 ngay trên trình duyệt (served tại `GET /portal/assets/kdf.js`) |
+| Browser KDF | `apps/bitwarden-worker/src/portal/kdf-browser.ts` → `kdf-bundle.ts` | Tính `masterPasswordHash` Argon2id & PBKDF2 trên Web Worker tách luồng UI (`worker-src 'self'`, fallback main thread; served tại `GET /portal/assets/kdf.js`) |
 | Security primitives | `apps/bitwarden-worker/src/security/{audit,body-limit,cors,crypto,jwt,locks,rate-limit,secrets,sessions,validation}.ts` | HKDF + `v2.gcm.<kid>`, JWT validation, D1 vault+sheet locks + heartbeat + lease fencing, atomic rate limit, body limit, CORS/CSRF, Zod v4 schemas |
 | Storage & Migration | `apps/bitwarden-worker/src/storage/{d1-kv,google-drive,google-sheets,memory,migration,schemas,errors,interface}.ts` | Fail-closed Sheet adapter, in-place tombstone deletes (`__DELETED__`), key-rotation migration, backup restore |
-| D1 Migrations | `apps/bitwarden-worker/migrations/0001_init.sql`, `0002_security_state.sql` | Schema KV, `rate_limits`, `security_audit_logs` hash-chain |
+| D1 Migrations | `apps/bitwarden-worker/migrations/0001_init.sql`, `0002_security_state.sql`, `0003_audit_chain_hardening.sql` | Schema KV, `rate_limits`, `security_audit_logs` hash-chain kèm `idx_audit_subject_id` và `UNIQUE idx_audit_prev_hash` |
 | Migration CLI | `apps/bitwarden-worker/src/cli/migrate-sheet.ts` → `scripts/migrate-sheet-encryption.mjs` | CLI chạy bằng Node để mã hóa legacy Sheet, xoay khóa `k1 → k2`, và `--restore <file>` |
-| Tests trọng tâm | `apps/bitwarden-worker/tests/d1-real-sqlite.test.ts` (14 tests), `security-hardening.test.ts`, `byo-multiuser.test.ts`, `bitwarden-protocol.test.ts`, `d1-kv.test.ts` | Kiểm thử SQLite D1 thật, lock concurrency, Portal UI (`node:vm`), chunked import `429` retry, OAuth mismatch/fallback, soft-delete re-import |
+| Tests trọng tâm | `apps/bitwarden-worker/tests/d1-real-sqlite.test.ts` (16 tests), `security-hardening.test.ts`, `byo-multiuser.test.ts`, `bitwarden-protocol.test.ts`, `d1-kv.test.ts` | Kiểm thử SQLite D1 thật, lock concurrency, audit isolation/chain, refresh `503` rollback, `X-Forwarded-For` ignore, disconnect lock, Portal UI (`node:vm`), KDF Worker protocol, chunked import `429` retry, OAuth mismatch/fallback, soft-delete re-import |
 | CI | `.github/workflows/ci.yml` | `npm ci`, `typecheck`, `test`, `build:portal-kdf` drift check, `dry-run`, migration CLI `--help`, `npm audit`, secret scan |
 
 ---
@@ -84,47 +89,46 @@ Toàn bộ các đợt hardening và fix tiền-production đã được hợp n
   6. Regression tests 13 & 14 trong `d1-real-sqlite.test.ts`.
 - **UX mã đăng ký:** Mã 8 ký tự điền vào cột **`Name`** của Bitwarden; **`masterPasswordHint`** giữ nguyên làm gợi ý mật khẩu cá nhân của người dùng.
 
+### Đợt hardening bảo mật & tối ưu máy yếu (`c67e25f`, 2026-12-22)
+
+- **Audit isolation & hash chain nguyên tử:** Đổi delimiter `|` sang `JSON.stringify([...])`, ghi `INSERT ... SELECT ... WHERE COALESCE(...) = ?8` kèm retry/backoff & index `0003_audit_chain_hardening.sql`; `/api/audit` chỉ lọc theo `subjectHash` (kể cả fallback Sheet dùng chung); thêm `sanitizeAuditCell` và siết regex `deviceIdentifier`.
+- **Tuần tự hóa binding & disconnect bền vững:** Thêm khóa `bw:lock:binding:<email>` và kiểm tra `isPortalSessionStillActive` (`portalGeneration`) bên trong mọi callback `withVaultWriteLock` (`create-vault`, `select-sheet`, `owner/verify`, `disconnect`); `disconnect` thu hồi cả refresh token của session lẫn binding, vô hiệu hóa mọi SID Portal cũ và lưu trạng thái `disconnected`; `resolveStorage` chặn tài khoản OAuth đã ngắt kết nối tự fallback sang Service Account Sheet.
+- **Refresh token state machine & rate limiting:** Chu trình `active -> rotating(nonce, leaseUntil)`, từ chối request song song `400` mà không revoke winner, rollback `rotating -> active` + `Retry-After` khi upstream Sheets lỗi tạm thời (`429`/`5xx`/timeout), ghi `bw:rt_used` + `bw:rt` mới trước khi xóa `rotating`; chỉ tin cậy `CF-Connecting-IP` ở production (bỏ qua `X-Forwarded-For` khi `ALLOW_INSECURE_HTTP !== "true"`) và bổ sung rate limit trước upstream Google cùng các route login/refresh/verify-password/password/KDF/2FA.
+- **2FA, Maintenance, CSP, UTF-8 & CLI:** Validate Base32 + độ dài ≥ 16 bytes cho key 2FA (`400`), xóa `recoveryCodeHash` khi tắt 2FA; đóng băng append `BW_AuditLogs` lên Sheet khi `MAINTENANCE_READ_ONLY=true`; `body-limit.ts` bắt lỗi UTF-8 (`400`); đổi `?error=`/`?warning=` sang allowlist `error_code`/`warning_code`, bổ sung `X-Frame-Options: DENY` và `worker-src 'self'`; sửa import lỗi, ẩn mật khẩu và kiểm tra bounds KDF/`https://` trong `scripts/setup-2fa.mjs`.
+- **Hiệu năng máy cấu hình thấp & Workers Free:** Đưa KDF sang Web Worker tách luồng UI (tự `worker.terminate()`, xóa buffer `pwBytes`/`emailBytes`, single-flight & khóa nút bấm); cache HKDF `CryptoKey` theo keyring (`WeakMap`) và giải mã song song theo batch 40; `D1KVStore` dùng `WeakSet` + lazy fallback (0 câu DDL trên D1 đã migrate, không chia sẻ Promise I/O xuyên request); `getCipherById`/`getFolderById` đọc đúng dòng mục tiêu, `deleteCiphers`/`deleteFolders` chỉ đọc 1 lần, preflight 50.000 ký tự/cell (`413`), cache OAuth access token theo email/context kèm CAS eviction & retry 1 lần khi `401`, lock polling có backoff (`maxAttempts = 25`), và bật `compatibility_date = "2026-04-01"`, `[observability]` (logs+traces), `[placement] mode = "smart"`.
+- **Lưu ý import:** `/api/ciphers/import` giữ lại folder deterministic khi chunk cipher lỗi để lần thử lại tái sử dụng idempotent không tạo trùng.
+
 ---
 
-## 5. Việc CÒN LẠI (Quy trình nâng cấp production & nghiệm thu vận hành)
+## 5. Việc CÒN LẠI (Nghiệm thu vận hành sau deploy `c67e25f`)
 
 > Xem hướng dẫn chi tiết từng lệnh trong [`docs/vi/MIGRATION_GUIDE.md`](./docs/vi/MIGRATION_GUIDE.md) (EN: [`docs/en/MIGRATION_GUIDE.md`](./docs/en/MIGRATION_GUIDE.md)).
 
-1. **Backup bắt buộc trước khi nâng cấp:**
-   - Export vault từ Bitwarden client (giữ bản dự phòng an toàn ngoài repo).
-   - Tạo bản sao Google Sheet đang chạy.
-   - Export D1 backup trước khi migrate (`npx wrangler d1 export ... --remote --config apps/bitwarden-worker/wrangler.local.toml`).
-2. **Áp dụng D1 migration mới (`0002_security_state.sql`):**
-   ```bash
-   npx wrangler d1 migrations apply sheetwarden-db --remote --config apps/bitwarden-worker/wrangler.local.toml
-   ```
-3. **Kiểm tra secrets & vars trên Cloudflare Worker (`apps/bitwarden-worker`):**
-   - Vars trong `wrangler.local.toml`: `PUBLIC_BASE_URL` (HTTPS cố định, vd `https://pass.idma.dev`), `ENCRYPT_SHEET_AT_REST = "true"`, `SERVER_ENC_KEY_ID`, `ALLOW_SAME_IP_REGISTRATION = "false"`, `MAINTENANCE_READ_ONLY = "false"`.
-   - Secrets (`npx wrangler secret put <NAME> --config apps/bitwarden-worker/wrangler.local.toml`): `JWT_SECRET` (≥ 32 bytes entropy), `SERVER_ENC_KEY` (32B base64), `GOOGLE_OAUTH_CLIENT_SECRET` (nếu dùng Server OAuth).
-4. **Deploy Worker bản `4b33b70`+:**
-   ```bash
-   npx wrangler deploy --config apps/bitwarden-worker/wrangler.local.toml
-   ```
-5. **Nghiệm thu thực tế với Google thật & xoay khóa (trên staging hoặc cửa sổ bảo trì):**
-   - **Portal + Google thật:**
-     - Đăng nhập tài khoản cũ chưa có `googleSub` → xác nhận bị khóa `403` cho tới khi xác minh Master Password qua `/portal/api/owner/verify`.
-     - Phục hồi vault BYO khi quyền Google cũ bị thu hồi (kiểm tra với Argon2id và PBKDF2 khác mặc định nếu có).
-     - Đổi OAuth client thất bại (app thiếu quyền ghi / `drive.file`) → xác nhận vault cũ vẫn sync bình thường; đổi sang client có quyền ghi → xác nhận chuyển thành công.
-     - Kiểm tra chuyển Sheet (chấp nhận bản đầy đủ, từ chối bản sao cũ thiếu item/folder).
-   - **Diễn tập xoay khóa (`k1` → `k2`):**
-     - Bật `MAINTENANCE_READ_ONLY = "true"`, deploy, đợi các lượt ghi đang chạy kết thúc (vì CLI dùng lock cục bộ).
-     - Chạy CLI `apps/bitwarden-worker/scripts/migrate-sheet-encryption.mjs` theo `docs/vi/MIGRATION_GUIDE.md` (có backup tự động và `--restore <file>` nếu cần khôi phục).
-     - Tắt `MAINTENANCE_READ_ONLY`, deploy với `SERVER_ENC_KEY_PREVIOUS` còn giữ `k1` để kiểm tra đăng nhập, 2FA, sync.
-     - **Chỉ bỏ khóa cũ (`k1`) sau khi** đã kiểm chứng toàn bộ vault (gồm cả 2FA & D1 bindings) đọc/sync bình thường.
+### Đã hoàn thành trên production (`pass.idma.dev`, 2026-12-22)
+- ✅ Đã áp dụng D1 migrations `0001_init.sql`, `0002_security_state.sql`, `0003_audit_chain_hardening.sql` lên `sheetwarden-db` remote (`No migrations to apply!`).
+- ✅ Đã đồng bộ cấu hình phi-secret vào `wrangler.local.toml` (`compatibility_date = "2026-04-01"`, `[observability]` logs+traces, `[placement] mode = "smart"`, `PUBLIC_BASE_URL = "https://pass.idma.dev"`).
+- ✅ Đã deploy Worker `c67e25f` lên `pass.idma.dev` và smoke check live thành công (`/health`, `/`, `/portal/assets/kdf.js`, `/api/config`).
+
+### Cần làm tiếp ở phiên sau
+1. **Nghiệm thu Web Portal với tài khoản BYO OAuth cũ & Bitwarden client:**
+   - Đăng nhập Web Portal lần đầu → hoàn tất xác minh Master Password **1 lần** để ghim `googleSub` cho binding legacy.
+   - Kiểm tra đăng nhập, refresh token, 2FA và sync trên Bitwarden client; kiểm tra luồng đổi OAuth client / chuyển Sheet khi có dịp.
+2. **Theo dõi Observability & đo thực tế máy yếu:**
+   - Xem Cloudflare Workers Observability (logs/traces, CPU time / memory) sau vài ngày chạy thực tế.
+   - Thử thao tác KDF trên thiết bị Android/iOS cấu hình thấp thật (Web Worker tách luồng UI đã kiểm thử qua `node:vm`, chưa đo trực tiếp trên điện thoại yếu).
+3. **Tùy chọn `preview_urls = false`:**
+   - Nếu không sử dụng Preview URLs trên `workers.dev`, thêm `preview_urls = false` vào `apps/bitwarden-worker/wrangler.local.toml`.
+4. **Diễn tập xoay khóa (`k1` → `k2`) & chuyển binding `v1.gcm.*` sang `v2.gcm.k2.*`:**
+   - Thực hiện trong cửa sổ `MAINTENANCE_READ_ONLY = "true"` sau khi backup đầy đủ Bitwarden vault export, bản sao Google Sheet, và `wrangler d1 export`.
+   - Chạy CLI `apps/bitwarden-worker/scripts/migrate-sheet-encryption.mjs` theo `docs/vi/MIGRATION_GUIDE.md`; chỉ bỏ khóa cũ (`k1`) sau khi kiểm chứng toàn bộ vault (gồm cả 2FA & D1 bindings) đọc/sync bình thường.
 
 ---
 
-## 6. Prompt mẫu để dán cho AI trên máy khác
+## 6. Prompt mẫu để mở đoạn chat mới
 
 ```text
-Hãy tiếp nhận dự án SheetWarden / Hugo Pass Manager tại repo này.
-Đọc AGENTS.md và AI_HANDOFF.md trước (và docs/vi/MIGRATION_GUIDE.md nếu làm nâng cấp/xoay khóa),
-sau đó kiểm tra git status/log mới nhất, chạy npm run typecheck && npm test để xác nhận môi trường máy này sẵn sàng,
-rồi báo lại ngắn gọn trạng thái và hỏi anh bước tiếp theo (nâng cấp production, nghiệm thu Google thật, hay sửa tính năng mới).
+Tiếp nhận dự án SheetWarden / Hugo Pass Manager tại repo này.
+Hãy đọc AGENTS.md và AI_HANDOFF.md trước để nắm toàn bộ trạng thái mới nhất (commit c67e25f đã deploy lên pass.idma.dev kèm D1 migrations 0001–0003).
+Kiểm tra nhanh git status/log mới nhất, rồi tóm tắt ngắn gọn trạng thái và hỏi anh muốn làm tiếp bước nào (nghiệm thu Portal/googleSub, kiểm tra Observability/CI, diễn tập xoay khóa k1->k2, hay sửa tính năng mới).
 Tuyệt đối không in/commit secret hoặc file .dev.vars / wrangler.local.toml.
 ```
