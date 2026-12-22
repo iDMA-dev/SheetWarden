@@ -149,9 +149,17 @@ export class MemoryKVStore implements KVStore {
   async appendAuditChain(entry: SecurityAuditChainInput): Promise<void> {
     const last = this.auditChain[this.auditChain.length - 1];
     const prevHash = last?.entryHash ?? 'GENESIS';
-    const entryHash = await sha256Hex(
-      `${prevHash}|${entry.timestamp}|${entry.event}|${entry.subjectHash}|${entry.deviceId}|${entry.ipHash}|${entry.status}|${entry.detail ?? ''}`,
-    );
+    const payload = JSON.stringify([
+      prevHash,
+      entry.timestamp,
+      entry.event,
+      entry.subjectHash,
+      entry.deviceId,
+      entry.ipHash,
+      entry.status,
+      entry.detail ?? '',
+    ]);
+    const entryHash = await sha256Hex(payload);
     this.auditChain.push({
       ...structuredClone(entry),
       id: this.auditChain.length + 1,
@@ -160,8 +168,14 @@ export class MemoryKVStore implements KVStore {
     });
   }
 
-  async listAuditChain(limit = 50): Promise<SecurityAuditChainRecord[]> {
-    return this.auditChain.slice(-limit).reverse().map((e) => structuredClone(e));
+  async listAuditChain(
+    limit = 50,
+    options?: { subjectHash?: string },
+  ): Promise<SecurityAuditChainRecord[]> {
+    const filtered = options?.subjectHash
+      ? this.auditChain.filter((e) => e.subjectHash === options.subjectHash)
+      : this.auditChain;
+    return filtered.slice(-limit).reverse().map((e) => structuredClone(e));
   }
 
   async list(options?: { prefix?: string }): Promise<{ keys: Array<{ name: string }> }> {
@@ -318,6 +332,18 @@ export class MemoryBitwardenStorage implements BitwardenStorageAdapter {
     return out;
   }
 
+  async getFolderById(userId: string, folderId: string): Promise<BwFolderRecord | null> {
+    const data = this.rawFolders.get(folderId);
+    if (!data) return null;
+    const folder = await this.decodeCell(
+      data,
+      `hugo-bw:sheet:folder:v1:${folderId}`,
+      BwFolderRecordSchema,
+      folderId,
+    );
+    return folder.userId === userId ? folder : null;
+  }
+
   async upsertFolder(folder: BwFolderRecord): Promise<void> {
     await this.upsertFolders([folder]);
   }
@@ -367,6 +393,18 @@ export class MemoryBitwardenStorage implements BitwardenStorageAdapter {
       }
     }
     return out;
+  }
+
+  async getCipherById(userId: string, cipherId: string): Promise<BwCipherRecord | null> {
+    const data = this.rawCiphers.get(cipherId);
+    if (!data) return null;
+    const cipher = await this.decodeCell(
+      data,
+      `hugo-bw:sheet:cipher:v1:${cipherId}`,
+      BwCipherRecordSchema,
+      cipherId,
+    );
+    return cipher.userId === userId ? cipher : null;
   }
 
   async upsertCiphers(ciphers: BwCipherRecord[]): Promise<void> {

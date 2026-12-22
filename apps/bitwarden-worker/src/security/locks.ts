@@ -38,11 +38,16 @@ export interface VaultWriteLockOptions {
 export type VaultWriteLockTarget =
   | string
   | {
+      email?: string;
       userId?: string;
       spreadsheetIds?: Array<string | null | undefined>;
       storage?: { getSpreadsheetId?: () => string };
       extraKeys?: string[];
     };
+
+export function bindingLockKey(email: string): string {
+  return `bw:lock:binding:${email.trim().toLowerCase()}`;
+}
 
 export function vaultLockKey(userId: string): string {
   return `bw:lock:vault:${userId}`;
@@ -72,8 +77,9 @@ export async function withOrderedWriteLocks<T>(
   }
 
   const ttlSeconds = options?.ttlSeconds ?? 20;
-  const maxAttempts = options?.maxAttempts ?? 120;
-  const delayMs = options?.delayMs ?? 50;
+  const maxAttempts = options?.maxAttempts ?? 25;
+  const baseDelayMs = options?.delayMs ?? 40;
+  const useBackoff = options?.delayMs === undefined;
   const token = generateRandomToken(16);
 
   let acquired = false;
@@ -95,7 +101,11 @@ export async function withOrderedWriteLocks<T>(
     for (let i = heldSoFar.length - 1; i >= 0; i--) {
       await kv.compareAndSwap(heldSoFar[i]!, token, null);
     }
-    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    const rawDelay = useBackoff
+      ? Math.min(400, baseDelayMs * Math.pow(1.45, attempt))
+      : baseDelayMs;
+    const jitter = useBackoff ? 0.75 + Math.random() * 0.5 : 1;
+    await new Promise((resolve) => setTimeout(resolve, Math.round(rawDelay * jitter)));
   }
 
   if (!acquired) {
@@ -193,6 +203,9 @@ export async function withVaultWriteLock<T>(
   if (typeof target === 'string') {
     if (target) keys.push(vaultLockKey(target));
   } else {
+    if (target.email) {
+      keys.push(bindingLockKey(target.email));
+    }
     if (target.userId) {
       keys.push(vaultLockKey(target.userId));
     }

@@ -367,6 +367,11 @@ describe('Bitwarden Worker Security Hardening Regression Suite', () => {
       refresh_token: string;
     };
 
+    const preReplaySync = await req('/api/sync', {
+      headers: { Authorization: `Bearer ${winner.access_token}` },
+    });
+    expect(preReplaySync.status).toBe(200);
+
     // 9. Refresh token reuse revokes the token family & active access/refresh tokens!
     const reuseRes = await req('/identity/connect/token', {
       method: 'POST',
@@ -740,12 +745,12 @@ describe('Bitwarden Worker Security Hardening Regression Suite', () => {
     const bindCookie = extractCookieValue(start.headers, '__Host-hugo_oauth_bind');
 
     const missingCookieCb = await req(`/portal/auth/google/callback?code=c1&state=${state}`);
-    expect(missingCookieCb.headers.get('Location')).toContain('missing');
+    expect(missingCookieCb.headers.get('Location')).toBe('/?error_code=oauth_browser_binding_missing');
 
     const wrongCookieCb = await req(`/portal/auth/google/callback?code=c1&state=${state}`, {
       headers: { Cookie: '__Host-hugo_oauth_bind=attacker-secret' },
     });
-    expect(wrongCookieCb.headers.get('Location')).toContain('initiating%20browser');
+    expect(wrongCookieCb.headers.get('Location')).toBe('/?error_code=oauth_browser_mismatch');
 
     // Valid browser still succeeds after attacker probe!
     const validCb = await req(`/portal/auth/google/callback?code=c1&state=${state}`, {
@@ -759,7 +764,7 @@ describe('Bitwarden Worker Security Hardening Regression Suite', () => {
     const replayCb = await req(`/portal/auth/google/callback?code=c1&state=${state}`, {
       headers: { Cookie: bindCookie },
     });
-    expect(replayCb.headers.get('Location')).toContain('h%E1%BA%BFt%20h%E1%BA%A1n');
+    expect(replayCb.headers.get('Location')).toBe('/?error_code=oauth_state_invalid');
 
     // 15. email_verified=false is rejected
     emailVerifiedMock = false;
@@ -769,7 +774,7 @@ describe('Bitwarden Worker Security Hardening Regression Suite', () => {
     const unverifiedCb = await req(`/portal/auth/google/callback?code=c1&state=${state2}`, {
       headers: { Cookie: bind2 },
     });
-    expect(unverifiedCb.headers.get('Location')).toContain('not%20verified');
+    expect(unverifiedCb.headers.get('Location')).toBe('/?error_code=oauth_email_unverified');
 
     // 16. Strict CORS: untrusted origin gets NO ACAO/ACAC; OPTIONS returns 403; Bitwarden API never emits ACAC
     const evilOpt = await req('/api/config', {

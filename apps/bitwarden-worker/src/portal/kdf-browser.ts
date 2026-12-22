@@ -108,11 +108,44 @@ export async function deriveBitwardenMasterPasswordHash(
     return bytesToBase64(new Uint8Array(hashBits));
   } finally {
     masterKey.fill(0);
+    pwBytes.fill(0);
+    emailBytes.fill(0);
   }
 }
 
-(
-  globalThis as unknown as {
-    __sheetwardenDeriveBitwardenHash?: typeof deriveBitwardenMasterPasswordHash;
-  }
-).__sheetwardenDeriveBitwardenHash = deriveBitwardenMasterPasswordHash;
+interface KdfWorkerGlobal {
+  postMessage(message: unknown): void;
+  onmessage: ((ev: { data?: { id?: number; masterPassword?: string; email?: string; params?: PortalKdfParams } }) => void) | null;
+}
+
+const isWorkerRuntime =
+  typeof document === 'undefined' &&
+  typeof self !== 'undefined' &&
+  typeof (self as unknown as Partial<KdfWorkerGlobal>).postMessage === 'function' &&
+  typeof (globalThis as unknown as { __sheetwardenForceMainThread?: boolean })
+    .__sheetwardenForceMainThread !== 'boolean';
+
+if (isWorkerRuntime) {
+  const workerSelf = self as unknown as KdfWorkerGlobal;
+  workerSelf.onmessage = async (ev) => {
+    const req = ev?.data;
+    if (!req || typeof req.id !== 'number') return;
+    try {
+      const hash = await deriveBitwardenMasterPasswordHash(
+        String(req.masterPassword ?? ''),
+        String(req.email ?? ''),
+        req.params ?? { kdf: 0, kdfIterations: 600_000 },
+      );
+      workerSelf.postMessage({ id: req.id, hash });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      workerSelf.postMessage({ id: req.id, error: msg });
+    }
+  };
+} else {
+  (
+    globalThis as unknown as {
+      __sheetwardenDeriveBitwardenHash?: typeof deriveBitwardenMasterPasswordHash;
+    }
+  ).__sheetwardenDeriveBitwardenHash = deriveBitwardenMasterPasswordHash;
+}

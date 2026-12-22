@@ -447,6 +447,9 @@ function utf8ToBytes2(value) {
   return textEncoder.encode(value);
 }
 function toBufferSource(bytes) {
+  if (bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+    return bytes;
+  }
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   return copy;
@@ -509,11 +512,10 @@ async function importAesGcmKey(keyBytes, usage) {
     [usage]
   );
 }
-async function encryptAesGcm(keyBytes, plaintext, aad) {
+async function encryptAesGcmWithKey(cryptoKey, plaintext, aad) {
   if (!aad) {
     throw new Error("AAD is required for AES-256-GCM encryption");
   }
-  const cryptoKey = await importAesGcmKey(keyBytes, "encrypt");
   const iv = randomBytes(IV_LENGTH_BYTES);
   const encrypted = await crypto.subtle.encrypt(
     {
@@ -528,7 +530,7 @@ async function encryptAesGcm(keyBytes, plaintext, aad) {
   const cipherBytes = new Uint8Array(encrypted);
   return `${CIPHER_PREFIX}.${bytesToBase64Url(iv)}.${bytesToBase64Url(cipherBytes)}`;
 }
-async function decryptAesGcm(keyBytes, encoded, aad) {
+async function decryptAesGcmWithKey(cryptoKey, encoded, aad) {
   if (!aad) {
     throw new Error("AAD is required for AES-256-GCM decryption");
   }
@@ -544,7 +546,6 @@ async function decryptAesGcm(keyBytes, encoded, aad) {
   if (cipherBytes.byteLength < 16) {
     throw new Error("Malformed AES-GCM ciphertext: missing authentication tag");
   }
-  const cryptoKey = await importAesGcmKey(keyBytes, "decrypt");
   try {
     const plaintext = await crypto.subtle.decrypt(
       {
@@ -560,6 +561,13 @@ async function decryptAesGcm(keyBytes, encoded, aad) {
   } catch {
     throw new Error("Decryption failed: invalid key, corrupted ciphertext, or AAD mismatch");
   }
+}
+async function decryptAesGcm(keyBytes, encoded, aad) {
+  if (!aad) {
+    throw new Error("AAD is required for AES-256-GCM decryption");
+  }
+  const cryptoKey = await importAesGcmKey(keyBytes, "decrypt");
+  return decryptAesGcmWithKey(cryptoKey, encoded, aad);
 }
 
 // ../../node_modules/zod/v4/classic/external.js
@@ -20502,6 +20510,8 @@ var AuditLogEntrySchema = external_exports.object({
 // src/security/crypto.ts
 var DEFAULT_KEY_ID = "k1";
 var HKDF_SALT = utf8ToBytes2("hugo-bw:hkdf:v2");
+var utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+var purposeKeyCache = /* @__PURE__ */ new WeakMap();
 function generateRandomToken(byteLength = 32) {
   return bytesToBase64Url(randomBytes(byteLength));
 }
@@ -20559,27 +20569,64 @@ function resolveKeyring(input2) {
 function derivePurposeKey(masterKey, purpose) {
   return hkdf(sha2562, masterKey, HKDF_SALT, utf8ToBytes2(`purpose:${purpose}`), 32);
 }
+async function getCachedPurposeCryptoKey(keyring, kid, purpose, usage, cacheable) {
+  const cacheKey = `${kid}:${purpose}:${usage}`;
+  if (cacheable) {
+    const existingMap = purposeKeyCache.get(keyring);
+    const hit = existingMap?.get(cacheKey);
+    if (hit) return hit;
+  }
+  const masterKey = keyring.keys.get(kid);
+  if (!masterKey) {
+    throw new Error(`Unknown encryption key version: ${kid}`);
+  }
+  const derivedKey = derivePurposeKey(masterKey, purpose);
+  let cryptoKey;
+  try {
+    cryptoKey = await crypto.subtle.importKey(
+      "raw",
+      toBufferSource(derivedKey),
+      { name: "AES-GCM", length: 256 },
+      false,
+      [usage]
+    );
+  } finally {
+    derivedKey.fill(0);
+  }
+  if (cacheable) {
+    let map2 = purposeKeyCache.get(keyring);
+    if (!map2) {
+      map2 = /* @__PURE__ */ new Map();
+      purposeKeyCache.set(keyring, map2);
+    }
+    map2.set(cacheKey, cryptoKey);
+  }
+  return cryptoKey;
+}
 function isEncryptedEnvelope(value) {
   return value.startsWith("v2.gcm.") || value.startsWith("v1.gcm.");
 }
 async function encryptAtRest(keyInput, plaintext, aad, purpose = "sheet") {
+  const cacheable = typeof keyInput !== "string";
   const keyring = resolveKeyring(keyInput);
-  const masterKey = keyring.keys.get(keyring.activeId);
-  if (!masterKey) {
+  if (!keyring.keys.has(keyring.activeId)) {
     throw new Error(`Missing active encryption key '${keyring.activeId}'`);
   }
-  const derivedKey = derivePurposeKey(masterKey, purpose);
-  try {
-    const v1 = await encryptAesGcm(derivedKey, utf8ToBytes2(plaintext), aad);
-    return `v2.gcm.${keyring.activeId}.${v1.slice("v1.gcm.".length)}`;
-  } finally {
-    derivedKey.fill(0);
-  }
+  const cryptoKey = await getCachedPurposeCryptoKey(
+    keyring,
+    keyring.activeId,
+    purpose,
+    "encrypt",
+    cacheable
+  );
+  const v1 = await encryptAesGcmWithKey(cryptoKey, utf8ToBytes2(plaintext), aad);
+  return `v2.gcm.${keyring.activeId}.${v1.slice("v1.gcm.".length)}`;
 }
 async function decryptAtRest(keyInput, ciphertext, aad, purpose = "sheet") {
   if (typeof ciphertext !== "string" || !ciphertext) {
     throw new Error("Ciphertext must be a non-empty string");
   }
+  const cacheable = typeof keyInput !== "string";
   const keyring = resolveKeyring(keyInput);
   if (ciphertext.startsWith("v2.gcm.")) {
     const parts = ciphertext.split(".");
@@ -20592,24 +20639,22 @@ async function decryptAtRest(keyInput, ciphertext, aad, purpose = "sheet") {
     if (!kid || !ivB64 || !ctB64) {
       throw new Error("Malformed v2 ciphertext envelope components");
     }
-    const masterKey = keyring.keys.get(kid);
-    if (!masterKey) {
-      throw new Error(`Unknown encryption key version: ${kid}`);
-    }
-    const derivedKey = derivePurposeKey(masterKey, purpose);
-    try {
-      const decrypted = await decryptAesGcm(derivedKey, `v1.gcm.${ivB64}.${ctB64}`, aad);
-      return new TextDecoder("utf-8", { fatal: true }).decode(decrypted);
-    } finally {
-      derivedKey.fill(0);
-    }
+    const cryptoKey = await getCachedPurposeCryptoKey(
+      keyring,
+      kid,
+      purpose,
+      "decrypt",
+      cacheable
+    );
+    const decrypted = await decryptAesGcmWithKey(cryptoKey, `v1.gcm.${ivB64}.${ctB64}`, aad);
+    return utf8Decoder.decode(decrypted);
   }
   if (ciphertext.startsWith("v1.gcm.")) {
     let lastError;
     for (const masterKey of keyring.keys.values()) {
       try {
         const decrypted = await decryptAesGcm(masterKey, ciphertext, aad);
-        return new TextDecoder("utf-8", { fatal: true }).decode(decrypted);
+        return utf8Decoder.decode(decrypted);
       } catch (err) {
         lastError = err;
       }
@@ -20627,6 +20672,18 @@ var StorageIntegrityError = class extends Error {
     this.name = "StorageIntegrityError";
   }
   code;
+};
+var SheetCellLimitError = class extends Error {
+  constructor(maxChars, actualChars) {
+    super(
+      `Item exceeds Google Sheets ${maxChars.toLocaleString("en-US")}-character per-cell limit (got ${actualChars}).`
+    );
+    this.maxChars = maxChars;
+    this.actualChars = actualChars;
+    this.name = "SheetCellLimitError";
+  }
+  maxChars;
+  actualChars;
 };
 
 // src/security/body-limit.ts
@@ -20833,9 +20890,17 @@ var MemoryKVStore = class {
   async appendAuditChain(entry) {
     const last = this.auditChain[this.auditChain.length - 1];
     const prevHash = last?.entryHash ?? "GENESIS";
-    const entryHash = await sha256Hex(
-      `${prevHash}|${entry.timestamp}|${entry.event}|${entry.subjectHash}|${entry.deviceId}|${entry.ipHash}|${entry.status}|${entry.detail ?? ""}`
-    );
+    const payload = JSON.stringify([
+      prevHash,
+      entry.timestamp,
+      entry.event,
+      entry.subjectHash,
+      entry.deviceId,
+      entry.ipHash,
+      entry.status,
+      entry.detail ?? ""
+    ]);
+    const entryHash = await sha256Hex(payload);
     this.auditChain.push({
       ...structuredClone(entry),
       id: this.auditChain.length + 1,
@@ -20843,8 +20908,9 @@ var MemoryKVStore = class {
       entryHash
     });
   }
-  async listAuditChain(limit = 50) {
-    return this.auditChain.slice(-limit).reverse().map((e) => structuredClone(e));
+  async listAuditChain(limit = 50, options) {
+    const filtered = options?.subjectHash ? this.auditChain.filter((e) => e.subjectHash === options.subjectHash) : this.auditChain;
+    return filtered.slice(-limit).reverse().map((e) => structuredClone(e));
   }
   async list(options) {
     const now = Date.now();
@@ -20875,6 +20941,9 @@ var VaultWriteLockLostError = class extends Error {
     this.name = "VaultWriteLockLostError";
   }
 };
+function bindingLockKey(email3) {
+  return `bw:lock:binding:${email3.trim().toLowerCase()}`;
+}
 function vaultLockKey(userId) {
   return `bw:lock:vault:${userId}`;
 }
@@ -20891,8 +20960,9 @@ async function withOrderedWriteLocks(kv, rawKeys, fn, options) {
     });
   }
   const ttlSeconds = options?.ttlSeconds ?? 20;
-  const maxAttempts = options?.maxAttempts ?? 120;
-  const delayMs = options?.delayMs ?? 50;
+  const maxAttempts = options?.maxAttempts ?? 25;
+  const baseDelayMs = options?.delayMs ?? 40;
+  const useBackoff = options?.delayMs === void 0;
   const token = generateRandomToken(16);
   let acquired = false;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -20913,7 +20983,9 @@ async function withOrderedWriteLocks(kv, rawKeys, fn, options) {
     for (let i = heldSoFar.length - 1; i >= 0; i--) {
       await kv.compareAndSwap(heldSoFar[i], token, null);
     }
-    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    const rawDelay = useBackoff ? Math.min(400, baseDelayMs * Math.pow(1.45, attempt)) : baseDelayMs;
+    const jitter = useBackoff ? 0.75 + Math.random() * 0.5 : 1;
+    await new Promise((resolve) => setTimeout(resolve, Math.round(rawDelay * jitter)));
   }
   if (!acquired) {
     throw new VaultWriteLockTimeoutError();
@@ -20990,6 +21062,9 @@ async function withVaultWriteLock(kv, target, fn, options) {
   if (typeof target === "string") {
     if (target) keys.push(vaultLockKey(target));
   } else {
+    if (target.email) {
+      keys.push(bindingLockKey(target.email));
+    }
     if (target.userId) {
       keys.push(vaultLockKey(target.userId));
     }
@@ -21016,18 +21091,31 @@ function redactSensitiveText(input2) {
 
 // src/storage/google-drive.ts
 var GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
+var GOOGLE_FETCH_TIMEOUT_MS = 15e3;
+function withTimeoutInit(init, timeoutMs = GOOGLE_FETCH_TIMEOUT_MS) {
+  if (init?.signal || typeof AbortSignal === "undefined" || typeof AbortSignal.timeout !== "function") {
+    return init ?? {};
+  }
+  return {
+    ...init ?? {},
+    signal: AbortSignal.timeout(timeoutMs)
+  };
+}
 async function refreshGoogleAccessToken(params) {
   const fetchFn = params.fetchImpl ?? fetch;
-  const resp = await fetchFn(GOOGLE_TOKEN_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      refresh_token: params.refreshToken,
-      client_id: params.clientId,
-      client_secret: params.clientSecret,
-      grant_type: "refresh_token"
-    }).toString()
-  });
+  const resp = await fetchFn(
+    GOOGLE_TOKEN_URL,
+    withTimeoutInit({
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        refresh_token: params.refreshToken,
+        client_id: params.clientId,
+        client_secret: params.clientSecret,
+        grant_type: "refresh_token"
+      }).toString()
+    })
+  );
   if (!resp.ok) {
     const errText = redactSensitiveText(await resp.text());
     throw new Error(`Google OAuth refresh failed (${resp.status}): ${errText}`);
@@ -21048,6 +21136,9 @@ var TAB_CIPHERS = "BW_Ciphers";
 var TAB_FOLDERS = "BW_Folders";
 var TAB_AUDIT = "BW_AuditLogs";
 var TOMBSTONE_ROW_ID = "__DELETED__";
+var MAX_SHEETS_CELL_CHARS = 5e4;
+var DECRYPT_BATCH_SIZE = 40;
+var SHEETS_FETCH_TIMEOUT_MS = 15e3;
 function pemToDerBytes(pem) {
   const normalized = pem.replace(/\\n/g, "\n");
   const body = normalized.replace(/-----BEGIN PRIVATE KEY-----/g, "").replace(/-----END PRIVATE KEY-----/g, "").replace(/\s+/g, "");
@@ -21084,13 +21175,17 @@ var GoogleSheetsBitwardenAdapter = class _GoogleSheetsBitwardenAdapter {
       beforeWriteGuard: guard
     });
   }
+  getAuthMode() {
+    return this.config.authMode === "oauth-refresh" ? "oauth-refresh" : "service-account";
+  }
   async encodeDataCell(obj, aad, schema) {
     const validated = schema.parse(obj);
     const json2 = JSON.stringify(validated);
-    if (!this.serverEncKey) {
-      return json2;
+    const encoded = this.serverEncKey ? await encryptAtRest(this.serverEncKey, json2, aad, "sheet") : json2;
+    if (encoded.length > MAX_SHEETS_CELL_CHARS) {
+      throw new SheetCellLimitError(MAX_SHEETS_CELL_CHARS, encoded.length);
     }
-    return encryptAtRest(this.serverEncKey, json2, aad, "sheet");
+    return encoded;
   }
   async decodeDataCell(cell, aad, schema, expectedId) {
     let rawJson;
@@ -21128,27 +21223,35 @@ var GoogleSheetsBitwardenAdapter = class _GoogleSheetsBitwardenAdapter {
       );
     }
   }
-  async getAccessToken() {
+  async getAccessTokenContext() {
     if (this.config.authMode === "oauth-refresh") {
-      const contextHash2 = await sha256Hex(
-        `${this.config.userEmail.trim().toLowerCase()}|${this.config.oauthClientId}|${this.spreadsheetId}`
-      );
-      const cacheKey2 = `bw:google:at:v2:${contextHash2}`;
-      const aad2 = `hugo-bw:google-at:v2:${contextHash2}`;
+      const normalizedEmail = this.config.userEmail.trim().toLowerCase();
+      const [emailHashFull, rtHashFull, contextHash2] = await Promise.all([
+        sha256Hex(normalizedEmail),
+        sha256Hex(this.config.refreshToken),
+        sha256Hex(
+          `${normalizedEmail}|${this.config.oauthClientId}|${this.spreadsheetId}`
+        )
+      ]);
+      const emailHash = emailHashFull.slice(0, 16);
+      const rtHint = rtHashFull.slice(0, 16);
+      const cacheKey2 = `bw:google:at:v2:${emailHash}:${contextHash2}:${rtHint}`;
+      const aad2 = `hugo-bw:google-at:v2:${emailHash}:${contextHash2}:${rtHint}`;
       const cached3 = await this.kv.get(cacheKey2);
       if (cached3) {
         if (this.serverEncKey) {
           if (isEncryptedEnvelope(cached3)) {
             try {
-              return await decryptAtRest(this.serverEncKey, cached3, aad2, "google-at");
+              const token = await decryptAtRest(this.serverEncKey, cached3, aad2, "google-at");
+              return { token, cacheKey: cacheKey2, rawCachedValue: cached3 };
             } catch {
-              await this.kv.delete(cacheKey2);
+              await this.kv.compareAndSwap(cacheKey2, cached3, null);
             }
           } else {
-            await this.kv.delete(cacheKey2);
+            await this.kv.compareAndSwap(cacheKey2, cached3, null);
           }
         } else if (!isEncryptedEnvelope(cached3)) {
-          return cached3;
+          return { token: cached3, cacheKey: cacheKey2, rawCachedValue: cached3 };
         }
       }
       const refreshed = await refreshGoogleAccessToken({
@@ -21160,7 +21263,7 @@ var GoogleSheetsBitwardenAdapter = class _GoogleSheetsBitwardenAdapter {
       const ttl2 = Math.max(300, refreshed.expiresIn - 300);
       const toCache2 = this.serverEncKey ? await encryptAtRest(this.serverEncKey, refreshed.accessToken, aad2, "google-at") : refreshed.accessToken;
       await this.kv.put(cacheKey2, toCache2, { expirationTtl: ttl2 });
-      return refreshed.accessToken;
+      return { token: refreshed.accessToken, cacheKey: cacheKey2, rawCachedValue: toCache2 };
     }
     const contextHash = await sha256Hex(
       `${this.config.serviceAccountEmail.trim().toLowerCase()}|${this.spreadsheetId}`
@@ -21172,15 +21275,16 @@ var GoogleSheetsBitwardenAdapter = class _GoogleSheetsBitwardenAdapter {
       if (this.serverEncKey) {
         if (isEncryptedEnvelope(cached2)) {
           try {
-            return await decryptAtRest(this.serverEncKey, cached2, aad, "google-at");
+            const token = await decryptAtRest(this.serverEncKey, cached2, aad, "google-at");
+            return { token, cacheKey, rawCachedValue: cached2 };
           } catch {
-            await this.kv.delete(cacheKey);
+            await this.kv.compareAndSwap(cacheKey, cached2, null);
           }
         } else {
-          await this.kv.delete(cacheKey);
+          await this.kv.compareAndSwap(cacheKey, cached2, null);
         }
       } else if (!isEncryptedEnvelope(cached2)) {
-        return cached2;
+        return { token: cached2, cacheKey, rawCachedValue: cached2 };
       }
     }
     const nowSec = Math.floor(Date.now() / 1e3);
@@ -21217,7 +21321,8 @@ var GoogleSheetsBitwardenAdapter = class _GoogleSheetsBitwardenAdapter {
       body: new URLSearchParams({
         grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
         assertion
-      }).toString()
+      }).toString(),
+      ...typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" ? { signal: AbortSignal.timeout(SHEETS_FETCH_TIMEOUT_MS) } : {}
     });
     if (!resp.ok) {
       const errText = await resp.text();
@@ -21227,19 +21332,33 @@ var GoogleSheetsBitwardenAdapter = class _GoogleSheetsBitwardenAdapter {
     const ttl = Math.max(300, (data.expires_in ?? 3600) - 600);
     const toCache = this.serverEncKey ? await encryptAtRest(this.serverEncKey, data.access_token, aad, "google-at") : data.access_token;
     await this.kv.put(cacheKey, toCache, { expirationTtl: ttl });
-    return data.access_token;
+    return { token: data.access_token, cacheKey, rawCachedValue: toCache };
   }
-  async sheetsRequest(path, init = {}) {
-    const token = await this.getAccessToken();
+  async sheetsRequest(path, init = {}, retryOn401 = true) {
+    const authCtx = await this.getAccessTokenContext();
     const url2 = `${SHEETS_API_BASE}/${encodeURIComponent(this.spreadsheetId)}${path}`;
+    const signal = init.signal ?? (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(SHEETS_FETCH_TIMEOUT_MS) : void 0);
     const resp = await this.fetchFn(url2, {
       ...init,
+      ...signal ? { signal } : {},
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${authCtx.token}`,
         "Content-Type": "application/json",
         ...init.headers ?? {}
       }
     });
+    if (resp.status === 401 && retryOn401) {
+      if (authCtx.rawCachedValue !== null) {
+        await this.kv.compareAndSwap(authCtx.cacheKey, authCtx.rawCachedValue, null);
+      } else {
+        await this.kv.delete(authCtx.cacheKey);
+      }
+      const method = (init.method ?? "GET").toUpperCase();
+      if (method !== "GET" && method !== "HEAD") {
+        await this.beforeWriteGuard?.();
+      }
+      return this.sheetsRequest(path, init, false);
+    }
     if (!resp.ok) {
       const text = await resp.text();
       throw new Error(`Google Sheets API error (${resp.status}): ${text}`);
@@ -21313,23 +21432,46 @@ var GoogleSheetsBitwardenAdapter = class _GoogleSheetsBitwardenAdapter {
         })
       });
     }
-    if ((await this.readRange(`${TAB_USERS}!A1:C1`)).length === 0) {
-      await this.writeRange(`${TAB_USERS}!A1:C1`, [["id", "updated_at", "data_json"]]);
+    const [uHdr, cHdr, fHdr, aHdr] = await Promise.all([
+      this.readRange(`${TAB_USERS}!A1:C1`),
+      this.readRange(`${TAB_CIPHERS}!A1:D1`),
+      this.readRange(`${TAB_FOLDERS}!A1:C1`),
+      this.readRange(`${TAB_AUDIT}!A1:F1`)
+    ]);
+    const headerUpdates = [];
+    if (uHdr.length === 0) {
+      headerUpdates.push({
+        range: `${TAB_USERS}!A1:C1`,
+        values: [["id", "updated_at", "data_json"]]
+      });
     }
-    if ((await this.readRange(`${TAB_CIPHERS}!A1:D1`)).length === 0) {
-      await this.writeRange(`${TAB_CIPHERS}!A1:D1`, [
-        ["id", "revision_date", "deleted_date", "data_json"]
-      ]);
+    if (cHdr.length === 0) {
+      headerUpdates.push({
+        range: `${TAB_CIPHERS}!A1:D1`,
+        values: [["id", "revision_date", "deleted_date", "data_json"]]
+      });
     }
-    if ((await this.readRange(`${TAB_FOLDERS}!A1:C1`)).length === 0) {
-      await this.writeRange(`${TAB_FOLDERS}!A1:C1`, [
-        ["id", "revision_date", "data_json"]
-      ]);
+    if (fHdr.length === 0) {
+      headerUpdates.push({
+        range: `${TAB_FOLDERS}!A1:C1`,
+        values: [["id", "revision_date", "data_json"]]
+      });
     }
-    if ((await this.readRange(`${TAB_AUDIT}!A1:F1`)).length === 0) {
-      await this.writeRange(`${TAB_AUDIT}!A1:F1`, [
-        ["timestamp", "event", "device_id", "ip_hash", "status", "detail"]
-      ]);
+    if (aHdr.length === 0) {
+      headerUpdates.push({
+        range: `${TAB_AUDIT}!A1:F1`,
+        values: [["timestamp", "event", "device_id", "ip_hash", "status", "detail"]]
+      });
+    }
+    if (headerUpdates.length > 0) {
+      await this.beforeWriteGuard?.();
+      await this.sheetsRequest("/values:batchUpdate", {
+        method: "POST",
+        body: JSON.stringify({
+          valueInputOption: "RAW",
+          data: headerUpdates
+        })
+      });
     }
   }
   assertUniqueColumnIds(rows, tabName) {
@@ -21403,7 +21545,10 @@ var GoogleSheetsBitwardenAdapter = class _GoogleSheetsBitwardenAdapter {
         foundRow = row;
       }
     }
-    if (!foundRow || !foundRow[2]) return null;
+    if (!foundRow) return null;
+    if (!foundRow[2]) {
+      throw new StorageIntegrityError("Malformed row in BW_Users", "SCHEMA_INVALID");
+    }
     return this.decodeDataCell(
       foundRow[2],
       `hugo-bw:sheet:user:v1:${foundRow[0]}`,
@@ -21434,7 +21579,7 @@ var GoogleSheetsBitwardenAdapter = class _GoogleSheetsBitwardenAdapter {
   async listFolders(userId) {
     const rows = await this.readRange(`${TAB_FOLDERS}!A2:C`);
     const seenIds = /* @__PURE__ */ new Set();
-    const out = [];
+    const pending = [];
     for (const row of rows) {
       const rowId = row[0];
       const cell = row[2];
@@ -21450,17 +21595,59 @@ var GoogleSheetsBitwardenAdapter = class _GoogleSheetsBitwardenAdapter {
         );
       }
       seenIds.add(rowId);
-      const folder = await this.decodeDataCell(
-        cell,
-        `hugo-bw:sheet:folder:v1:${rowId}`,
-        BwFolderRecordSchema,
-        rowId
+      pending.push({ rowId, cell });
+    }
+    const out = [];
+    for (let i = 0; i < pending.length; i += DECRYPT_BATCH_SIZE) {
+      const decoded = await Promise.all(
+        pending.slice(i, i + DECRYPT_BATCH_SIZE).map(
+          (item) => this.decodeDataCell(
+            item.cell,
+            `hugo-bw:sheet:folder:v1:${item.rowId}`,
+            BwFolderRecordSchema,
+            item.rowId
+          )
+        )
       );
-      if (folder.userId === userId) {
-        out.push(folder);
+      for (const folder of decoded) {
+        if (folder.userId === userId) {
+          out.push(folder);
+        }
       }
     }
     return out;
+  }
+  async getFolderById(userId, folderId) {
+    const rows = await this.readRange(`${TAB_FOLDERS}!A2:C`);
+    const seenIds = /* @__PURE__ */ new Set();
+    let foundRow;
+    for (const row of rows) {
+      const rowId = row[0];
+      const cell = row[2];
+      if (rowId === TOMBSTONE_ROW_ID) continue;
+      if (!rowId && !cell) continue;
+      if (!rowId || !cell) {
+        throw new StorageIntegrityError("Malformed row in BW_Folders", "SCHEMA_INVALID");
+      }
+      if (seenIds.has(rowId)) {
+        throw new StorageIntegrityError(
+          `Duplicate folder ID '${rowId}' in BW_Folders`,
+          "DUPLICATE_ID"
+        );
+      }
+      seenIds.add(rowId);
+      if (rowId === folderId) {
+        foundRow = row;
+      }
+    }
+    if (!foundRow || !foundRow[2]) return null;
+    const folder = await this.decodeDataCell(
+      foundRow[2],
+      `hugo-bw:sheet:folder:v1:${folderId}`,
+      BwFolderRecordSchema,
+      folderId
+    );
+    return folder.userId === userId ? folder : null;
   }
   async upsertFolder(folder) {
     await this.upsertFolders([folder]);
@@ -21503,12 +21690,23 @@ var GoogleSheetsBitwardenAdapter = class _GoogleSheetsBitwardenAdapter {
     }
   }
   async deleteFolder(userId, folderId) {
+    await this.deleteFolders(userId, [folderId]);
+  }
+  async deleteFolders(userId, folderIds) {
+    if (folderIds.length === 0) return;
+    const targetSet = new Set(folderIds);
     const rows = await this.readRange(`${TAB_FOLDERS}!A2:C`);
     const seenIds = /* @__PURE__ */ new Set();
-    let foundRow;
-    for (const row of rows) {
+    const matches = [];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
       const rowId = row[0];
-      if (!rowId || rowId === TOMBSTONE_ROW_ID) continue;
+      const cell = row[2];
+      if (rowId === TOMBSTONE_ROW_ID) continue;
+      if (!rowId && !cell) continue;
+      if (!rowId || !cell) {
+        throw new StorageIntegrityError("Malformed row in BW_Folders", "SCHEMA_INVALID");
+      }
       if (seenIds.has(rowId)) {
         throw new StorageIntegrityError(
           `Duplicate folder ID '${rowId}' in BW_Folders`,
@@ -21516,27 +21714,31 @@ var GoogleSheetsBitwardenAdapter = class _GoogleSheetsBitwardenAdapter {
         );
       }
       seenIds.add(rowId);
-      if (rowId === folderId) {
-        foundRow = row;
+      if (targetSet.has(rowId)) {
+        matches.push({ rowId, sheetRow: i + 2, cell });
       }
     }
-    if (!foundRow || !foundRow[2]) return;
-    const folder = await this.decodeDataCell(
-      foundRow[2],
-      `hugo-bw:sheet:folder:v1:${foundRow[0]}`,
-      BwFolderRecordSchema,
-      folderId
-    );
-    if (folder.userId === userId) {
-      await this.deleteRowsByIds(TAB_FOLDERS, [folderId]);
+    const sheetRows = [];
+    for (let i = 0; i < matches.length; i += DECRYPT_BATCH_SIZE) {
+      const batch = matches.slice(i, i + DECRYPT_BATCH_SIZE);
+      const decoded = await Promise.all(
+        batch.map(
+          (m) => this.decodeDataCell(
+            m.cell,
+            `hugo-bw:sheet:folder:v1:${m.rowId}`,
+            BwFolderRecordSchema,
+            m.rowId
+          )
+        )
+      );
+      decoded.forEach((folder, idx) => {
+        if (folder.userId === userId) {
+          sheetRows.push(batch[idx].sheetRow);
+        }
+      });
     }
-  }
-  async deleteFolders(userId, folderIds) {
-    if (folderIds.length === 0) return;
-    const owned = new Set((await this.listFolders(userId)).map((f) => f.id));
-    const authorizedIds = folderIds.filter((id) => owned.has(id));
-    if (authorizedIds.length > 0) {
-      await this.deleteRowsByIds(TAB_FOLDERS, authorizedIds);
+    if (sheetRows.length > 0) {
+      await this.tombstoneSheetRows(TAB_FOLDERS, sheetRows);
     }
   }
   getSpreadsheetId() {
@@ -21545,7 +21747,7 @@ var GoogleSheetsBitwardenAdapter = class _GoogleSheetsBitwardenAdapter {
   async listCiphers(userId) {
     const rows = await this.readRange(`${TAB_CIPHERS}!A2:D`);
     const seenIds = /* @__PURE__ */ new Set();
-    const out = [];
+    const pending = [];
     for (const row of rows) {
       const rowId = row[0];
       const cell = row[3];
@@ -21561,17 +21763,59 @@ var GoogleSheetsBitwardenAdapter = class _GoogleSheetsBitwardenAdapter {
         );
       }
       seenIds.add(rowId);
-      const cipher = await this.decodeDataCell(
-        cell,
-        `hugo-bw:sheet:cipher:v1:${rowId}`,
-        BwCipherRecordSchema,
-        rowId
+      pending.push({ rowId, cell });
+    }
+    const out = [];
+    for (let i = 0; i < pending.length; i += DECRYPT_BATCH_SIZE) {
+      const decoded = await Promise.all(
+        pending.slice(i, i + DECRYPT_BATCH_SIZE).map(
+          (item) => this.decodeDataCell(
+            item.cell,
+            `hugo-bw:sheet:cipher:v1:${item.rowId}`,
+            BwCipherRecordSchema,
+            item.rowId
+          )
+        )
       );
-      if (cipher.userId === userId) {
-        out.push(cipher);
+      for (const cipher of decoded) {
+        if (cipher.userId === userId) {
+          out.push(cipher);
+        }
       }
     }
     return out;
+  }
+  async getCipherById(userId, cipherId) {
+    const rows = await this.readRange(`${TAB_CIPHERS}!A2:D`);
+    const seenIds = /* @__PURE__ */ new Set();
+    let foundRow;
+    for (const row of rows) {
+      const rowId = row[0];
+      const cell = row[3];
+      if (rowId === TOMBSTONE_ROW_ID) continue;
+      if (!rowId && !cell) continue;
+      if (!rowId || !cell) {
+        throw new StorageIntegrityError("Malformed row in BW_Ciphers", "SCHEMA_INVALID");
+      }
+      if (seenIds.has(rowId)) {
+        throw new StorageIntegrityError(
+          `Duplicate cipher ID '${rowId}' in BW_Ciphers`,
+          "DUPLICATE_ID"
+        );
+      }
+      seenIds.add(rowId);
+      if (rowId === cipherId) {
+        foundRow = row;
+      }
+    }
+    if (!foundRow || !foundRow[3]) return null;
+    const cipher = await this.decodeDataCell(
+      foundRow[3],
+      `hugo-bw:sheet:cipher:v1:${cipherId}`,
+      BwCipherRecordSchema,
+      cipherId
+    );
+    return cipher.userId === userId ? cipher : null;
   }
   async upsertCiphers(ciphers) {
     if (ciphers.length === 0) return;
@@ -21617,26 +21861,58 @@ var GoogleSheetsBitwardenAdapter = class _GoogleSheetsBitwardenAdapter {
   }
   async deleteCiphers(userId, cipherIds) {
     if (cipherIds.length === 0) return;
-    const owned = new Set((await this.listCiphers(userId)).map((c) => c.id));
-    const authorizedIds = cipherIds.filter((id) => owned.has(id));
-    if (authorizedIds.length > 0) {
-      await this.deleteRowsByIds(TAB_CIPHERS, authorizedIds);
+    const targetSet = new Set(cipherIds);
+    const rows = await this.readRange(`${TAB_CIPHERS}!A2:D`);
+    const seenIds = /* @__PURE__ */ new Set();
+    const matches = [];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const rowId = row[0];
+      const cell = row[3];
+      if (rowId === TOMBSTONE_ROW_ID) continue;
+      if (!rowId && !cell) continue;
+      if (!rowId || !cell) {
+        throw new StorageIntegrityError("Malformed row in BW_Ciphers", "SCHEMA_INVALID");
+      }
+      if (seenIds.has(rowId)) {
+        throw new StorageIntegrityError(
+          `Duplicate cipher ID '${rowId}' in BW_Ciphers`,
+          "DUPLICATE_ID"
+        );
+      }
+      seenIds.add(rowId);
+      if (targetSet.has(rowId)) {
+        matches.push({ rowId, sheetRow: i + 2, cell });
+      }
+    }
+    const sheetRows = [];
+    for (let i = 0; i < matches.length; i += DECRYPT_BATCH_SIZE) {
+      const batch = matches.slice(i, i + DECRYPT_BATCH_SIZE);
+      const decoded = await Promise.all(
+        batch.map(
+          (m) => this.decodeDataCell(
+            m.cell,
+            `hugo-bw:sheet:cipher:v1:${m.rowId}`,
+            BwCipherRecordSchema,
+            m.rowId
+          )
+        )
+      );
+      decoded.forEach((cipher, idx) => {
+        if (cipher.userId === userId) {
+          sheetRows.push(batch[idx].sheetRow);
+        }
+      });
+    }
+    if (sheetRows.length > 0) {
+      await this.tombstoneSheetRows(TAB_CIPHERS, sheetRows);
     }
   }
   /**
    * Tombstones matching rows in place (`__DELETED__`) instead of shifting row indices with
    * `deleteDimension`, preventing concurrent inserts/updates from targeting shifted rows.
    */
-  async deleteRowsByIds(tabName, ids) {
-    if (ids.length === 0) return;
-    const targetSet = new Set(ids);
-    const idRows = await this.readRange(`${tabName}!A2:A`);
-    const sheetRows = [];
-    idRows.forEach((row, idx) => {
-      if (row[0] && row[0] !== TOMBSTONE_ROW_ID && targetSet.has(row[0])) {
-        sheetRows.push(idx + 2);
-      }
-    });
+  async tombstoneSheetRows(tabName, sheetRows) {
     if (sheetRows.length === 0) return;
     const lastCol = tabName === TAB_CIPHERS ? "D" : "C";
     const tombstoneValues = tabName === TAB_CIPHERS ? [[TOMBSTONE_ROW_ID, "", "", ""]] : [[TOMBSTONE_ROW_ID, "", ""]];

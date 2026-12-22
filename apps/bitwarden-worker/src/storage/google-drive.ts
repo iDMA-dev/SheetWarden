@@ -23,6 +23,18 @@ export interface DriveFileInfo {
   };
 }
 
+const GOOGLE_FETCH_TIMEOUT_MS = 15_000;
+
+function withTimeoutInit(init: RequestInit | undefined, timeoutMs = GOOGLE_FETCH_TIMEOUT_MS): RequestInit {
+  if (init?.signal || typeof AbortSignal === 'undefined' || typeof AbortSignal.timeout !== 'function') {
+    return init ?? {};
+  }
+  return {
+    ...(init ?? {}),
+    signal: AbortSignal.timeout(timeoutMs),
+  };
+}
+
 export function buildGoogleAuthUrl(params: {
   clientId: string;
   redirectUri: string;
@@ -36,7 +48,6 @@ export function buildGoogleAuthUrl(params: {
     scope: 'openid email https://www.googleapis.com/auth/drive.file',
     access_type: 'offline',
     prompt: 'consent',
-    include_granted_scopes: 'true',
     state: params.state,
   });
   if (params.codeChallenge) {
@@ -110,11 +121,14 @@ export async function exchangeGoogleAuthCode(params: {
     formBody.set('code_verifier', params.codeVerifier);
   }
 
-  const tokenResp = await fetchFn(GOOGLE_TOKEN_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: formBody.toString(),
-  });
+  const tokenResp = await fetchFn(
+    GOOGLE_TOKEN_URL,
+    withTimeoutInit({
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: formBody.toString(),
+    }),
+  );
 
   if (!tokenResp.ok) {
     const errText = redactSensitiveText(await tokenResp.text());
@@ -131,9 +145,12 @@ export async function exchangeGoogleAuthCode(params: {
     throw new Error('Google OAuth token exchange did not return an access_token');
   }
 
-  const userResp = await fetchFn(GOOGLE_USERINFO_URL, {
-    headers: { Authorization: `Bearer ${tokenData.access_token}` },
-  });
+  const userResp = await fetchFn(
+    GOOGLE_USERINFO_URL,
+    withTimeoutInit({
+      headers: { Authorization: `Bearer ${tokenData.access_token}` },
+    }),
+  );
   if (!userResp.ok) {
     const errText = redactSensitiveText(await userResp.text());
     throw new Error(`Google userinfo failed (${userResp.status}): ${errText}`);
@@ -179,16 +196,19 @@ export async function refreshGoogleAccessToken(params: {
   fetchImpl?: typeof fetch;
 }): Promise<{ accessToken: string; expiresIn: number }> {
   const fetchFn = params.fetchImpl ?? fetch;
-  const resp = await fetchFn(GOOGLE_TOKEN_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      refresh_token: params.refreshToken,
-      client_id: params.clientId,
-      client_secret: params.clientSecret,
-      grant_type: 'refresh_token',
-    }).toString(),
-  });
+  const resp = await fetchFn(
+    GOOGLE_TOKEN_URL,
+    withTimeoutInit({
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        refresh_token: params.refreshToken,
+        client_id: params.clientId,
+        client_secret: params.clientSecret,
+        grant_type: 'refresh_token',
+      }).toString(),
+    }),
+  );
   if (!resp.ok) {
     const errText = redactSensitiveText(await resp.text());
     throw new Error(`Google OAuth refresh failed (${resp.status}): ${errText}`);
@@ -203,16 +223,24 @@ export async function refreshGoogleAccessToken(params: {
 export async function revokeGoogleToken(
   token: string,
   fetchImpl?: typeof fetch,
-): Promise<void> {
+): Promise<boolean> {
   const fetchFn = fetchImpl ?? fetch;
   try {
-    await fetchFn(GOOGLE_REVOKE_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ token }).toString(),
-    });
+    const resp = await fetchFn(
+      GOOGLE_REVOKE_URL,
+      withTimeoutInit(
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ token }).toString(),
+        },
+        10_000,
+      ),
+    );
+    return resp.ok;
   } catch {
-    // Best-effort revocation
+    // Best-effort revocation; caller reports warning if unconfirmed
+    return false;
   }
 }
 
@@ -228,9 +256,12 @@ async function listDriveFilesByQuery(
     orderBy: 'modifiedTime desc',
     pageSize: '100',
   });
-  const resp = await fetchFn(`${GOOGLE_DRIVE_FILES_URL}?${query.toString()}`, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-  });
+  const resp = await fetchFn(
+    `${GOOGLE_DRIVE_FILES_URL}?${query.toString()}`,
+    withTimeoutInit({
+      headers: { Authorization: `Bearer ${accessToken}` },
+    }),
+  );
   if (!resp.ok) {
     const text = redactSensitiveText(await resp.text());
     throw new Error(`Google Drive list failed (${resp.status}): ${text}`);
@@ -270,7 +301,7 @@ export async function createDriveFolder(
   const fetchFn = fetchImpl ?? fetch;
   const resp = await fetchFn(
     `${GOOGLE_DRIVE_FILES_URL}?fields=id,name,mimeType,parents,webViewLink`,
-    {
+    withTimeoutInit({
       method: 'POST',
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -281,7 +312,7 @@ export async function createDriveFolder(
         mimeType: DRIVE_FOLDER_MIME,
         ...(parentId ? { parents: [parentId] } : {}),
       }),
-    },
+    }),
   );
   if (!resp.ok) {
     const text = redactSensitiveText(await resp.text());
@@ -299,7 +330,7 @@ export async function createDriveSpreadsheet(
   const fetchFn = fetchImpl ?? fetch;
   const resp = await fetchFn(
     `${GOOGLE_DRIVE_FILES_URL}?fields=id,name,mimeType,parents,webViewLink`,
-    {
+    withTimeoutInit({
       method: 'POST',
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -310,7 +341,7 @@ export async function createDriveSpreadsheet(
         mimeType: DRIVE_SHEET_MIME,
         ...(folderId ? { parents: [folderId] } : {}),
       }),
-    },
+    }),
   );
   if (!resp.ok) {
     const text = redactSensitiveText(await resp.text());
@@ -330,9 +361,9 @@ export async function getDriveFileMetadata(
   });
   const resp = await fetchFn(
     `${GOOGLE_DRIVE_FILES_URL}/${encodeURIComponent(fileId)}?${query.toString()}`,
-    {
+    withTimeoutInit({
       headers: { Authorization: `Bearer ${accessToken}` },
-    },
+    }),
   );
   if (!resp.ok) {
     const text = redactSensitiveText(await resp.text());

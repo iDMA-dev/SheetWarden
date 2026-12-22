@@ -310,6 +310,55 @@ let currentLang = 'en';
 let hintVisible = false;
 let cachedHint = undefined;
 let csrfToken = null;
+let kdfInFlight = false;
+let portalActionBusy = false;
+
+const ALLOWED_NOTICE_CODES = new Set([
+  'oauth_denied',
+  'oauth_missing_params',
+  'oauth_browser_binding_missing',
+  'oauth_state_invalid',
+  'oauth_browser_mismatch',
+  'oauth_state_used',
+  'oauth_byo_missing',
+  'oauth_exchange_failed',
+  'oauth_email_unverified',
+  'oauth_email_not_allowed',
+  'oauth_sub_mismatch',
+  'oauth_sub_bound_other_email',
+  'oauth_missing_refresh_token',
+  'oauth_rate_limited',
+  'oauth_server_disabled',
+  'oauth_legacy_sub_pending',
+  'oauth_sheet_not_writable_preserved',
+]);
+
+function setActionButtonsDisabled(disabled) {
+  [
+    'createVaultBtn',
+    'verifyOwnerSubBtn',
+    'selectExistingBtn',
+    'selectManualBtn',
+    'disconnectBtn',
+    'logoutBtn',
+    'refreshDriveBtn',
+    'pickerBtn',
+  ].forEach((id) => {
+    const el = $(id);
+    if (el) el.disabled = disabled;
+  });
+}
+
+function copyText(text, okMsg) {
+  if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+    showToast(t('toastCopyErr'), false);
+    return;
+  }
+  navigator.clipboard.writeText(text).then(
+    () => showToast(okMsg, true),
+    () => showToast(t('toastCopyErr'), false),
+  );
+}
 
 // Safe static rich-text segments (no innerHTML anywhere)
 const RICH_SEGMENTS = {
@@ -538,6 +587,27 @@ const I18N = {
     toastCopyUrl: 'Đã copy Server URL!',
     toastCopyBackupUrl: 'Đã copy Backup Server URL!',
     toastCopyEmail: 'Đã copy Email!',
+    toastCopyErr: 'Không thể sao chép tự động. Vui lòng bôi đen và copy thủ công.',
+    toastKdfComputing: 'Đang tính toán khóa bảo mật trên thiết bị...',
+    toastKdfBusy: 'Đang xử lý tác vụ xác thực khác. Vui lòng đợi vài giây.',
+    toastKdfOom: 'Thiết bị không đủ bộ nhớ để chạy Argon2id theo cấu hình vault này.',
+    notice_oauth_denied: 'Bạn đã hủy hoặc từ chối cấp quyền Google OAuth.',
+    notice_oauth_missing_params: 'Thiếu tham số code hoặc state từ Google OAuth.',
+    notice_oauth_browser_binding_missing: 'Thiếu cookie xác thực trình duyệt OAuth hoặc phiên đã hết hạn.',
+    notice_oauth_state_invalid: 'OAuth state không hợp lệ hoặc đã hết hạn.',
+    notice_oauth_browser_mismatch: 'OAuth state không khớp với trình duyệt đã khởi tạo.',
+    notice_oauth_state_used: 'OAuth state này đã được sử dụng.',
+    notice_oauth_byo_missing: 'Thiếu thông tin BYO OAuth Client trong phiên đăng nhập.',
+    notice_oauth_exchange_failed: 'Không thể đổi mã xác thực với Google OAuth. Vui lòng kiểm tra lại Client ID/Secret.',
+    notice_oauth_email_unverified: 'Tài khoản Google của bạn chưa xác minh địa chỉ email.',
+    notice_oauth_email_not_allowed: 'Email này không nằm trong danh sách được phép truy cập server.',
+    notice_oauth_sub_mismatch: 'Định danh tài khoản Google (sub) không khớp với chủ sở hữu đã đăng ký của email này.',
+    notice_oauth_sub_bound_other_email: 'Tài khoản Google này đã được liên kết với một email khác.',
+    notice_oauth_missing_refresh_token: 'Google không cấp refresh_token. Hãy thu hồi quyền ứng dụng trong Google Account rồi đăng nhập lại.',
+    notice_oauth_rate_limited: 'Quá nhiều lượt đăng nhập OAuth. Vui lòng thử lại sau.',
+    notice_oauth_server_disabled: 'Server chưa bật OAuth dùng chung — vui lòng nhập Google OAuth Client ID & Secret riêng của bạn.',
+    notice_oauth_legacy_sub_pending: 'Cần xác minh Master Password trên Portal để khóa định danh Google (sub) và áp dụng thông tin OAuth mới.',
+    notice_oauth_sheet_not_writable_preserved: 'OAuth app mới không có quyền ghi vào Google Sheet hiện tại (drive.file). Kết nối vault cũ vẫn được giữ nguyên.',
     regenRegCodeBtn: 'Tạo mã đăng ký mới (5 phút)',
     regCodeDoneText: '✓ Tài khoản Bitwarden đã tạo — đã khóa đăng ký mới cho email này.',
     portalHintLabel: 'Gợi ý Master Password (chỉ xem được sau khi đăng nhập Google — không gửi email hay lộ công khai)',
@@ -634,6 +704,27 @@ const I18N = {
     toastCopyUrl: 'Copied Server URL!',
     toastCopyBackupUrl: 'Copied Backup Server URL!',
     toastCopyEmail: 'Copied Email!',
+    toastCopyErr: 'Clipboard copy failed. Please select and copy manually.',
+    toastKdfComputing: 'Computing encryption key locally on your device...',
+    toastKdfBusy: 'Another verification task is already running. Please wait.',
+    toastKdfOom: 'This device does not have enough memory to run the vault Argon2id parameters.',
+    notice_oauth_denied: 'Google OAuth authorization was canceled or denied.',
+    notice_oauth_missing_params: 'Missing OAuth code or state parameters.',
+    notice_oauth_browser_binding_missing: 'OAuth browser binding cookie is missing or expired.',
+    notice_oauth_state_invalid: 'OAuth state is invalid or expired.',
+    notice_oauth_browser_mismatch: 'OAuth state does not match the initiating browser.',
+    notice_oauth_state_used: 'OAuth state has already been used.',
+    notice_oauth_byo_missing: 'Missing BYO OAuth client metadata in state.',
+    notice_oauth_exchange_failed: 'Google OAuth token exchange failed. Please check your Client ID/Secret.',
+    notice_oauth_email_unverified: 'Your Google account email is not verified.',
+    notice_oauth_email_not_allowed: 'This email is not permitted to access this server.',
+    notice_oauth_sub_mismatch: 'Google account identity (sub) does not match the registered owner of this email.',
+    notice_oauth_sub_bound_other_email: 'This Google account is already linked to a different email binding.',
+    notice_oauth_missing_refresh_token: 'Google did not issue a refresh_token. Revoke the app in your Google Account and sign in again.',
+    notice_oauth_rate_limited: 'Too many OAuth attempts. Try again later.',
+    notice_oauth_server_disabled: 'Shared Server OAuth is disabled — please enter your own Google OAuth Client ID & Secret below.',
+    notice_oauth_legacy_sub_pending: 'Owner password verification is required on the Portal to bind your Google account identity (sub) and apply the reconnected OAuth credentials.',
+    notice_oauth_sheet_not_writable_preserved: 'The reconnected Google OAuth app cannot write to your active Google Sheet under drive.file. Your previous vault connection was preserved.',
     regenRegCodeBtn: 'Generate New Code (5 min)',
     regCodeDoneText: '✓ Bitwarden account registered — new signups for this email are permanently locked.',
     portalHintLabel: 'Master Password Hint (protected by your Google login — never emailed or public)',
@@ -935,10 +1026,10 @@ function renderState(me) {
     $('selectExistingBtn').disabled = false;
     $('selectManualBtn').disabled = false;
     $('pickerBtn').disabled = false;
-    $('rebindVerifyBlock').classList.add('hidden');
+    $('rebindVerifyBlock').classList.toggle('hidden', !me.disconnectedVault);
     $('rebindArgonFallback').classList.add('hidden');
     $('legacySubVerifyRow').classList.add('hidden');
-    $('confirmNewVaultRow').classList.add('hidden');
+    $('confirmNewVaultRow').classList.toggle('hidden', !me.disconnectedVault);
     $('bindingStatusBadge').textContent = t('statusNotConnected');
     $('bindingStatusBadge').className = 'badge warn';
     $('bindingDetails').classList.add('hidden');
@@ -949,10 +1040,12 @@ function renderState(me) {
 
 async function init() {
   const params = new URLSearchParams(window.location.search);
-  if (params.get('error')) {
-    showToast(params.get('error'), false);
-  } else if (params.get('warning')) {
-    showToast(params.get('warning'), false);
+  const errorCode = params.get('error_code');
+  const warningCode = params.get('warning_code');
+  if (errorCode && ALLOWED_NOTICE_CODES.has(errorCode)) {
+    showToast(t('notice_' + errorCode), false);
+  } else if (warningCode && ALLOWED_NOTICE_CODES.has(warningCode)) {
+    showToast(t('notice_' + warningCode), false);
   }
   try {
     const me = await api('/portal/api/me');
@@ -979,7 +1072,71 @@ document.querySelectorAll('.tab').forEach((btn) => {
   });
 });
 
-$('refreshDriveBtn').addEventListener('click', loadDriveLists);
+$('refreshDriveBtn').addEventListener('click', async () => {
+  if (portalActionBusy) return;
+  const btn = $('refreshDriveBtn');
+  btn.disabled = true;
+  try {
+    await loadDriveLists();
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+async function deriveBitwardenHashOffThread(masterPassword, email, params) {
+  if (typeof Worker !== 'function') {
+    const deriveHelper = typeof globalThis.__sheetwardenDeriveBitwardenHash === 'function'
+      ? globalThis.__sheetwardenDeriveBitwardenHash
+      : null;
+    if (deriveHelper) {
+      return deriveHelper(masterPassword, email, params);
+    }
+    return deriveBitwardenPbkdf2Hash(masterPassword, email, params.kdfIterations);
+  }
+  return new Promise((resolve, reject) => {
+    let worker;
+    try {
+      worker = new Worker('/portal/assets/kdf.js');
+    } catch {
+      const deriveHelper = typeof globalThis.__sheetwardenDeriveBitwardenHash === 'function'
+        ? globalThis.__sheetwardenDeriveBitwardenHash
+        : null;
+      if (deriveHelper) {
+        deriveHelper(masterPassword, email, params).then(resolve, reject);
+      } else {
+        deriveBitwardenPbkdf2Hash(masterPassword, email, params.kdfIterations).then(resolve, reject);
+      }
+      return;
+    }
+    const reqId = 1;
+    const cleanup = () => {
+      try { worker.terminate(); } catch {}
+    };
+    worker.onmessage = (ev) => {
+      cleanup();
+      const data = ev && ev.data ? ev.data : {};
+      if (data.error) {
+        reject(
+          /memory|RangeError|allocation|OOM/i.test(String(data.error))
+            ? new Error(t('toastKdfOom'))
+            : new Error(String(data.error)),
+        );
+        return;
+      }
+      resolve(data.hash);
+    };
+    worker.onerror = () => {
+      cleanup();
+      reject(new Error(t('toastKdfOom')));
+    };
+    try {
+      worker.postMessage({ id: reqId, masterPassword, email, params });
+    } catch (err) {
+      cleanup();
+      reject(err instanceof RangeError ? new Error(t('toastKdfOom')) : err);
+    }
+  });
+}
 
 async function deriveBitwardenPbkdf2Hash(masterPassword, email, iterations) {
   const enc = new TextEncoder();
@@ -1026,8 +1183,16 @@ async function deriveBitwardenPbkdf2Hash(masterPassword, email, iterations) {
 }
 
 async function resolveRebindMasterPasswordHash() {
-  if (!currentState || !currentState.registration || !currentState.registration.registered) {
+  const needsVerify = Boolean(
+    currentState &&
+      ((currentState.registration && currentState.registration.registered) ||
+        currentState.disconnectedVault),
+  );
+  if (!needsVerify) {
     return undefined;
+  }
+  if (kdfInFlight) {
+    throw new Error(t('toastKdfBusy'));
   }
   const kdfResp = await api('/portal/api/owner/kdf');
   const kdfType = kdfResp && kdfResp.kdfSettings ? kdfResp.kdfSettings.kdfType : kdfResp.kdf;
@@ -1035,19 +1200,22 @@ async function resolveRebindMasterPasswordHash() {
   const memory = kdfResp && kdfResp.kdfSettings ? kdfResp.kdfSettings.memory : kdfResp.kdfMemory;
   const parallelism = kdfResp && kdfResp.kdfSettings ? kdfResp.kdfSettings.parallelism : kdfResp.kdfParallelism;
   const pw = $('rebindMasterPassword').value;
-  const deriveHelper = typeof globalThis.__sheetwardenDeriveBitwardenHash === 'function'
-    ? globalThis.__sheetwardenDeriveBitwardenHash
-    : null;
 
   if (kdfType === 1) {
-    if (pw && deriveHelper) {
+    if (pw) {
       $('rebindArgonFallback').classList.add('hidden');
-      return deriveHelper(pw, currentState.email, {
-        kdf: 1,
-        kdfIterations: iterations,
-        kdfMemory: memory,
-        kdfParallelism: parallelism,
-      });
+      showToast(t('toastKdfComputing'), true);
+      kdfInFlight = true;
+      try {
+        return await deriveBitwardenHashOffThread(pw, currentState.email, {
+          kdf: 1,
+          kdfIterations: iterations,
+          kdfMemory: memory,
+          kdfParallelism: parallelism,
+        });
+      } finally {
+        kdfInFlight = false;
+      }
     }
     $('rebindArgonFallback').classList.remove('hidden');
     const providedHash = $('rebindPasswordHash').value.trim();
@@ -1061,23 +1229,31 @@ async function resolveRebindMasterPasswordHash() {
   if (!pw) {
     throw new Error(t('toastMissingRebindPw'));
   }
-  if (deriveHelper) {
-    return deriveHelper(pw, currentState.email, {
+  showToast(t('toastKdfComputing'), true);
+  kdfInFlight = true;
+  try {
+    return await deriveBitwardenHashOffThread(pw, currentState.email, {
       kdf: 0,
       kdfIterations: iterations,
     });
+  } finally {
+    kdfInFlight = false;
   }
-  return deriveBitwardenPbkdf2Hash(pw, currentState.email, iterations);
 }
 
 $('createVaultBtn').addEventListener('click', async () => {
-  const btn = $('createVaultBtn');
-  btn.disabled = true;
+  if (portalActionBusy) return;
+  portalActionBusy = true;
+  setActionButtonsDisabled(true);
   try {
-    const isRegistered = Boolean(currentState && currentState.registration && currentState.registration.registered);
+    const needsRebindVerify = Boolean(
+      currentState &&
+        ((currentState.registration && currentState.registration.registered) ||
+          currentState.disconnectedVault),
+    );
     let confirmNewVault = false;
     let masterPasswordHash;
-    if (isRegistered) {
+    if (needsRebindVerify) {
       if (!$('confirmNewVaultCheckbox').checked) {
         throw new Error(t('toastMissingRebindConfirm'));
       }
@@ -1104,16 +1280,19 @@ $('createVaultBtn').addEventListener('click', async () => {
   } catch (e) {
     showToast(e.message, false);
   } finally {
+    portalActionBusy = false;
+    setActionButtonsDisabled(false);
     $('rebindMasterPassword').value = '';
     $('rebindPasswordHash').value = '';
     $('confirmNewVaultCheckbox').checked = false;
-    btn.disabled = false;
+    if (currentState) renderState(currentState);
   }
 });
 
 $('verifyOwnerSubBtn').addEventListener('click', async () => {
-  const btn = $('verifyOwnerSubBtn');
-  btn.disabled = true;
+  if (portalActionBusy) return;
+  portalActionBusy = true;
+  setActionButtonsDisabled(true);
   try {
     const masterPasswordHash = await resolveRebindMasterPasswordHash();
     const res = await api('/portal/api/owner/verify', {
@@ -1132,26 +1311,32 @@ $('verifyOwnerSubBtn').addEventListener('click', async () => {
   } catch (e) {
     showToast(e.message, false);
   } finally {
+    portalActionBusy = false;
+    setActionButtonsDisabled(false);
     $('rebindMasterPassword').value = '';
     $('rebindPasswordHash').value = '';
-    btn.disabled = false;
+    if (currentState) renderState(currentState);
   }
 });
 
 async function connectSheetId(spreadsheetId) {
+  if (portalActionBusy) return;
   if (!spreadsheetId) {
     showToast(t('toastMissingId'), false);
     return;
   }
-  const isRegistered = Boolean(currentState && currentState.registration && currentState.registration.registered);
-  const currentSheetId = currentState && currentState.binding ? currentState.binding.spreadsheetId : null;
-  const needsOwnerVerify =
-    isRegistered &&
-    (spreadsheetId !== currentSheetId || Boolean(currentState && currentState.oauthClientMismatch));
-  const masterPasswordHash = needsOwnerVerify
-    ? await resolveRebindMasterPasswordHash()
-    : undefined;
+  portalActionBusy = true;
+  setActionButtonsDisabled(true);
   try {
+    const isRegistered = Boolean(currentState && currentState.registration && currentState.registration.registered);
+    const currentSheetId = currentState && currentState.binding ? currentState.binding.spreadsheetId : null;
+    const needsOwnerVerify =
+      Boolean(currentState && currentState.disconnectedVault) ||
+      (isRegistered &&
+        (spreadsheetId !== currentSheetId || Boolean(currentState && currentState.oauthClientMismatch)));
+    const masterPasswordHash = needsOwnerVerify
+      ? await resolveRebindMasterPasswordHash()
+      : undefined;
     await api('/portal/api/drive/select-sheet', {
       method: 'POST',
       body: JSON.stringify({ spreadsheetId, masterPasswordHash }),
@@ -1160,8 +1345,11 @@ async function connectSheetId(spreadsheetId) {
     const me = await api('/portal/api/me');
     renderState(me);
   } finally {
+    portalActionBusy = false;
+    setActionButtonsDisabled(false);
     $('rebindMasterPassword').value = '';
     $('rebindPasswordHash').value = '';
+    if (currentState) renderState(currentState);
   }
 }
 
@@ -1182,7 +1370,10 @@ $('selectManualBtn').addEventListener('click', async () => {
 });
 
 $('disconnectBtn').addEventListener('click', async () => {
+  if (portalActionBusy) return;
   if (!confirm(t('confirmDisconnect'))) return;
+  portalActionBusy = true;
+  setActionButtonsDisabled(true);
   try {
     await api('/portal/api/disconnect', {
       method: 'POST',
@@ -1196,25 +1387,38 @@ $('disconnectBtn').addEventListener('click', async () => {
     });
   } catch (e) {
     showToast(e.message, false);
+  } finally {
+    portalActionBusy = false;
+    setActionButtonsDisabled(false);
+    if (currentState) renderState(currentState);
   }
 });
 
 $('logoutBtn').addEventListener('click', async () => {
-  await api('/portal/api/logout', { method: 'POST', body: '{}' });
-  renderState({
-    authenticated: false,
-    serverOAuthEnabled: currentState && currentState.serverOAuthEnabled,
-    backupServerUrl: currentState && currentState.backupServerUrl,
-  });
+  if (portalActionBusy) return;
+  portalActionBusy = true;
+  setActionButtonsDisabled(true);
+  try {
+    await api('/portal/api/logout', { method: 'POST', body: '{}' });
+    renderState({
+      authenticated: false,
+      serverOAuthEnabled: currentState && currentState.serverOAuthEnabled,
+      backupServerUrl: currentState && currentState.backupServerUrl,
+    });
+  } catch (e) {
+    showToast(e.message, false);
+  } finally {
+    portalActionBusy = false;
+    setActionButtonsDisabled(false);
+    if (currentState) renderState(currentState);
+  }
 });
 
 $('copyRedirectBtn').addEventListener('click', () => {
-  navigator.clipboard.writeText($('redirectUriText').textContent);
-  showToast(t('toastCopyRedirect'));
+  copyText($('redirectUriText').textContent, t('toastCopyRedirect'));
 });
 $('copyBackupRedirectBtn').addEventListener('click', () => {
-  navigator.clipboard.writeText($('backupRedirectUriText').textContent);
-  showToast(t('toastCopyBackupRedirect'));
+  copyText($('backupRedirectUriText').textContent, t('toastCopyBackupRedirect'));
 });
 
 $('byoStartBtn').addEventListener('click', async () => {
@@ -1239,23 +1443,19 @@ $('byoStartBtn').addEventListener('click', async () => {
 });
 
 $('copyUrlBtn').addEventListener('click', () => {
-  navigator.clipboard.writeText($('serverUrlText').textContent);
-  showToast(t('toastCopyUrl'));
+  copyText($('serverUrlText').textContent, t('toastCopyUrl'));
 });
 $('copyBackupUrlBtn').addEventListener('click', () => {
-  navigator.clipboard.writeText($('backupServerUrlText').textContent);
-  showToast(t('toastCopyBackupUrl'));
+  copyText($('backupServerUrlText').textContent, t('toastCopyBackupUrl'));
 });
 $('copyEmailBtn').addEventListener('click', () => {
-  navigator.clipboard.writeText($('bitwardenEmailText').textContent);
-  showToast(t('toastCopyEmail'));
+  copyText($('bitwardenEmailText').textContent, t('toastCopyEmail'));
 });
 
 $('copyRegCodeBtn').addEventListener('click', () => {
   const code = currentState && currentState.registration && currentState.registration.code;
   if (!code) return;
-  navigator.clipboard.writeText(code);
-  showToast(t('toastCopyRegCode'));
+  copyText(code, t('toastCopyRegCode'));
 });
 
 $('regenRegCodeBtn').addEventListener('click', async () => {

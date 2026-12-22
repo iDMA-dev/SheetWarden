@@ -145,6 +145,15 @@ export function parseRefreshTokenIndex(raw: string): RefreshTokenIndexRecord | n
         userId: parsed.userId,
         deviceIdentifier: parsed.deviceIdentifier,
         tokenFamilyId: parsed.tokenFamilyId,
+        ...(parsed.state === 'active' || parsed.state === 'rotating'
+          ? { state: parsed.state }
+          : {}),
+        ...(typeof parsed.rotateNonce === 'string'
+          ? { rotateNonce: parsed.rotateNonce }
+          : {}),
+        ...(typeof parsed.leaseUntil === 'number'
+          ? { leaseUntil: parsed.leaseUntil }
+          : {}),
       };
     }
     return null;
@@ -158,20 +167,21 @@ export async function clearAllPortalAccessTokenCaches(
   email: string,
 ): Promise<void> {
   const normalized = email.trim().toLowerCase();
-  await kv.delete(`bw:google:at:${normalized}`);
+  const emailHash = (await sha256Hex(normalized)).slice(0, 16);
+  const deletions: Promise<void>[] = [
+    kv.delete(`bw:google:at:${normalized}`),
+  ];
   if (kv.list) {
-    const listed = await kv.list({ prefix: 'bw:google:at:v2:' });
-    // Also clean any per-email v2 hash keys if tracked in user cache index
-    const idxRaw = await kv.get(`bw:google:at_idx:${await sha256Hex(normalized)}`);
-    if (idxRaw) {
-      try {
-        const keys = JSON.parse(idxRaw) as string[];
-        await Promise.all(keys.map((k) => kv.delete(k)));
-      } catch {
-        // ignore
-      }
-      await kv.delete(`bw:google:at_idx:${await sha256Hex(normalized)}`);
+    const [sheetKeys, portalKeys] = await Promise.all([
+      kv.list({ prefix: `bw:google:at:v2:${emailHash}:` }),
+      kv.list({ prefix: `bw:google:portal-at:v2:${emailHash}:` }),
+    ]);
+    for (const k of sheetKeys.keys) {
+      deletions.push(kv.delete(k.name));
     }
-    void listed;
+    for (const k of portalKeys.keys) {
+      deletions.push(kv.delete(k.name));
+    }
   }
+  await Promise.all(deletions);
 }

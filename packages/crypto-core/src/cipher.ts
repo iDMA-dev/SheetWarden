@@ -26,19 +26,14 @@ async function importAesGcmKey(
   );
 }
 
-/**
- * Encrypts plaintext using AES-256-GCM with a fresh 96-bit CSPRNG nonce and mandatory AAD.
- * Output format: `v1.gcm.<base64url(iv)>.<base64url(ciphertext_and_tag)>`.
- */
-export async function encryptAesGcm(
-  keyBytes: Uint8Array,
+export async function encryptAesGcmWithKey(
+  cryptoKey: CryptoKey,
   plaintext: Uint8Array,
   aad: string,
 ): Promise<string> {
   if (!aad) {
     throw new Error('AAD is required for AES-256-GCM encryption');
   }
-  const cryptoKey = await importAesGcmKey(keyBytes, 'encrypt');
   const iv = randomBytes(IV_LENGTH_BYTES);
   const encrypted = await crypto.subtle.encrypt(
     {
@@ -56,10 +51,23 @@ export async function encryptAesGcm(
 }
 
 /**
- * Decrypts `v1.gcm.<iv>.<ciphertext_and_tag>` and verifies AAD + GCM tag.
+ * Encrypts plaintext using AES-256-GCM with a fresh 96-bit CSPRNG nonce and mandatory AAD.
+ * Output format: `v1.gcm.<base64url(iv)>.<base64url(ciphertext_and_tag)>`.
  */
-export async function decryptAesGcm(
+export async function encryptAesGcm(
   keyBytes: Uint8Array,
+  plaintext: Uint8Array,
+  aad: string,
+): Promise<string> {
+  if (!aad) {
+    throw new Error('AAD is required for AES-256-GCM encryption');
+  }
+  const cryptoKey = await importAesGcmKey(keyBytes, 'encrypt');
+  return encryptAesGcmWithKey(cryptoKey, plaintext, aad);
+}
+
+export async function decryptAesGcmWithKey(
+  cryptoKey: CryptoKey,
   encoded: string,
   aad: string,
 ): Promise<Uint8Array> {
@@ -80,7 +88,6 @@ export async function decryptAesGcm(
     throw new Error('Malformed AES-GCM ciphertext: missing authentication tag');
   }
 
-  const cryptoKey = await importAesGcmKey(keyBytes, 'decrypt');
   try {
     const plaintext = await crypto.subtle.decrypt(
       {
@@ -96,4 +103,19 @@ export async function decryptAesGcm(
   } catch {
     throw new Error('Decryption failed: invalid key, corrupted ciphertext, or AAD mismatch');
   }
+}
+
+/**
+ * Decrypts `v1.gcm.<iv>.<ciphertext_and_tag>` and verifies AAD + GCM tag.
+ */
+export async function decryptAesGcm(
+  keyBytes: Uint8Array,
+  encoded: string,
+  aad: string,
+): Promise<Uint8Array> {
+  if (!aad) {
+    throw new Error('AAD is required for AES-256-GCM decryption');
+  }
+  const cryptoKey = await importAesGcmKey(keyBytes, 'decrypt');
+  return decryptAesGcmWithKey(cryptoKey, encoded, aad);
 }

@@ -15,3 +15,12 @@ export class StorageIntegrityError extends Error {
     this.name = 'StorageIntegrityError';
   }
 }
+
+export class SheetCellLimitError extends Error {
+  constructor(public readonly maxChars: number, public readonly actualChars: number) {
+    super(
+      `Item exceeds Google Sheets ${maxChars.toLocaleString('en-US')}-character per-cell limit (got ${actualChars}).`,
+    );
+    this.name = 'SheetCellLimitError';
+  }
+}

@@ -16,6 +16,8 @@ import {
 import {
   D1KVStore,
   GoogleSheetsBitwardenAdapter,
+  MemoryBitwardenStorage,
+  MemoryKVStore,
   createBitwardenApp,
   type BitwardenWorkerEnv,
   type BwCipherRecord,
@@ -24,6 +26,8 @@ import {
   type D1DatabaseLike,
   type D1PreparedStatementLike,
 } from '../src/index.js';
+import { PORTAL_KDF_JS } from '../src/portal/kdf-bundle.js';
+import { pseudonymizeEmail } from '../src/security/audit.js';
 import {
   encryptAtRest,
   generateUuid,
@@ -50,8 +54,13 @@ class RealSqliteD1Database implements D1DatabaseLike {
       resolve(__dirname, '../migrations/0002_security_state.sql'),
       'utf8',
     );
+    const auditSql = readFileSync(
+      resolve(__dirname, '../migrations/0003_audit_chain_hardening.sql'),
+      'utf8',
+    );
     this.db.exec(initSql);
     this.db.exec(secSql);
+    this.db.exec(auditSql);
   }
 
   prepare(query: string): D1PreparedStatementLike {
@@ -1582,8 +1591,7 @@ describe('Real SQLite D1 Integration, Lock Serialization, Owner Verification, & 
     const badCb = await req(`/portal/auth/google/callback?code=c2&state=${byoState}`, {
       headers: { Cookie: byoBind },
     });
-    expect(badCb.headers.get('Location')).toContain('warning=');
-    expect(badCb.headers.get('Location')).toContain('preserved');
+    expect(badCb.headers.get('Location')).toBe('/?warning_code=oauth_sheet_not_writable_preserved');
 
     // Existing Bitwarden client MUST still sync cleanly using preserved server OAuth binding!
     const syncStillWorks = await req('/api/sync', {
@@ -1634,8 +1642,7 @@ describe('Real SQLite D1 Integration, Lock Serialization, Owner Verification, & 
     const roCb = await req(`/portal/auth/google/callback?code=c_ro&state=${roState}`, {
       headers: { Cookie: roBind },
     });
-    expect(roCb.headers.get('Location')).toContain('warning=');
-    expect(roCb.headers.get('Location')).toContain('preserved');
+    expect(roCb.headers.get('Location')).toBe('/?warning_code=oauth_sheet_not_writable_preserved');
 
     // 4. Legacy binding missing `googleSub`: session MUST be strictly locked down (403 on hint, disconnect, Drive, select/create, reg-code) until /portal/api/owner/verify!
     const legacyBinding = JSON.parse(
@@ -1653,7 +1660,7 @@ describe('Real SQLite D1 Integration, Lock Serialization, Owner Verification, & 
     const legCb = await req(`/portal/auth/google/callback?code=c4&state=${legState}`, {
       headers: { Cookie: legBind },
     });
-    expect(legCb.headers.get('Location')).toContain('warning=');
+    expect(legCb.headers.get('Location')).toBe('/?warning_code=oauth_legacy_sub_pending');
     expect(await kv.get('bw:binding:sub:google-sub-alice-001')).toBeNull();
 
     const legCookie = extractCookieValue(legCb.headers, '__Host-hugo_portal_sid');
@@ -2632,7 +2639,7 @@ describe('Real SQLite D1 Integration, Lock Serialization, Owner Verification, & 
     expect(k1Sync.ciphers.map((c) => c.name)).toEqual(['2.c_initial', '2.inflight_must_survive']);
   });
 
-  it('11. Batches /api/ciphers/import within quota, rolls back folders on cipher failure, and reuses existing folders on retry', async () => {
+  it('11. Batches /api/ciphers/import within quota, preserves deterministic folders on cipher failure, and reuses existing folders on retry', async () => {
     const sqlite = new RealSqliteD1Database();
     const pem = await generateMockSaPem();
     const mock = createInMemorySheetMock();
@@ -2724,7 +2731,7 @@ describe('Real SQLite D1 Integration, Lock Serialization, Owner Verification, & 
     const folderIdSet1 = new Set(sync1.folders.map((f) => f.id));
     expect(sync1.ciphers.every((c) => c.folderId && folderIdSet1.has(c.folderId))).toBe(true);
 
-    // 2. Cipher append failure rolls back newly inserted folders (120 folders intact, zero leaked folders)
+    // 2. Cipher append failure preserves deterministic folders (122 folders) for idempotent reuse on retry
     mock.failNextCipherAppends(1);
     const failedImport = await app.request(
       'https://pass.idma.dev/api/ciphers/import',
@@ -2749,7 +2756,7 @@ describe('Real SQLite D1 Integration, Lock Serialization, Owner Verification, & 
         headers: { Authorization: `Bearer ${access_token}` },
       }, env)
     ).json()) as { folders: Array<{ id: string; name: string }>; ciphers: Array<{ name: string }> };
-    expect(syncAfterRollback.folders).toHaveLength(120);
+    expect(syncAfterRollback.folders).toHaveLength(122);
     expect(syncAfterRollback.ciphers).toHaveLength(200);
 
     // 3. Even if folders already persisted before retry, retrying identical import reuses existing folders (zero duplicates!)
@@ -2783,8 +2790,8 @@ describe('Real SQLite D1 Integration, Lock Serialization, Owner Verification, & 
       folders: Array<{ id: string; name: string }>;
       ciphers: Array<{ name: string; folderId: string | null }>;
     };
-    // Only 1 new folder ('2.new_unique_folder') was added; '2.folder_0' was reused -> 121 total!
-    expect(syncAfterRetry.folders).toHaveLength(121);
+    // Retrying the previous import reuses deterministic folders without duplicates, plus 1 new unique folder -> 123 total
+    expect(syncAfterRetry.folders).toHaveLength(123);
     const reusedF0 = syncAfterRetry.folders.find((f) => f.name === '2.folder_0')!;
     const retriedC0 = syncAfterRetry.ciphers.find((c) => c.name === '2.retried_c0')!;
     expect(retriedC0.folderId).toBe(reusedF0.id);
@@ -2905,7 +2912,7 @@ describe('Real SQLite D1 Integration, Lock Serialization, Owner Verification, & 
     const recCb = await req(`/portal/auth/google/callback?code=c_rec&state=${recState}`, {
       headers: { Cookie: recBind },
     });
-    expect(recCb.headers.get('Location')).toContain('warning=');
+    expect(recCb.headers.get('Location')).toBe('/?warning_code=oauth_legacy_sub_pending');
     const recCookie = extractCookieValue(recCb.headers, '__Host-hugo_portal_sid');
 
     const recMe = (await (
@@ -3645,7 +3652,7 @@ describe('Real SQLite D1 Integration, Lock Serialization, Owner Verification, & 
     const byoCb = await req(`/portal/auth/google/callback?code=c_byo&state=${byoState}`, {
       headers: { Cookie: extractCookieValue(byoStart.headers, '__Host-hugo_oauth_bind') },
     });
-    expect(byoCb.headers.get('Location')).toContain('preserved');
+    expect(byoCb.headers.get('Location')).toBe('/?warning_code=oauth_sheet_not_writable_preserved');
     const byoCookie = extractCookieValue(byoCb.headers, '__Host-hugo_portal_sid');
 
     // Clear access-token cache so next reads MUST refresh binding.encryptedRefreshToken (rt_srv_init)
@@ -3821,5 +3828,729 @@ describe('Real SQLite D1 Integration, Lock Serialization, Owner Verification, & 
     expect(syncRestored.ciphers).toHaveLength(1);
     expect(syncRestored.ciphers[0]!.id).toBe(cipherId);
     expect(syncRestored.ciphers[0]!.deletedDate).toBeNull();
+  });
+
+  it('15. Regression suite: audit isolation + atomic hash chain + zero DDL on migrated D1 + disconnect lock + refresh state machine + 50k cell limit + 401 retry + 2FA validation + CSP/error_code UI', async () => {
+    // 15a. D1KVStore executes 0 DDL statements on a migrated database
+    let ddlCount = 0;
+    const baseDb = new RealSqliteD1Database();
+    const countingDb: D1DatabaseLike = {
+      prepare(query: string) {
+        if (/^\s*CREATE\s+(TABLE|INDEX|UNIQUE\s+INDEX)/i.test(query)) {
+          ddlCount += 1;
+        }
+        return baseDb.prepare(query);
+      },
+    };
+    const kv = new D1KVStore(countingDb);
+    await kv.put('k:test', 'v:test');
+    expect(await kv.get('k:test')).toBe('v:test');
+    expect(ddlCount).toBe(0);
+
+    // 15b. Concurrent appendAuditChain creates a valid, un-forked hash chain
+    await Promise.all(
+      Array.from({ length: 8 }, (_, idx) =>
+        kv.appendAuditChain({
+          timestamp: `2026-12-22T00:00:0${idx}.000Z`,
+          event: `CONCURRENT_${idx}`,
+          subjectHash: idx % 2 === 0 ? 'usr:alice' : 'usr:bob',
+          deviceId: 'dev_test',
+          ipHash: 'ip1234',
+          status: 'SUCCESS',
+          detail: 'pipe|chars|ignored',
+        }),
+      ),
+    );
+    const allAudit = await kv.listAuditChain(20);
+    expect(allAudit).toHaveLength(8);
+    // Ordered newest first; verify strict linear chain
+    for (let i = 0; i < allAudit.length - 1; i++) {
+      expect(allAudit[i]!.prevHash).toBe(allAudit[i + 1]!.entryHash);
+    }
+    expect(allAudit[allAudit.length - 1]!.prevHash).toBe('GENESIS');
+    const aliceOnly = await kv.listAuditChain(20, { subjectHash: 'usr:alice' });
+    expect(aliceOnly).toHaveLength(4);
+    expect(aliceOnly.every((e) => e.subjectHash === 'usr:alice')).toBe(true);
+
+    // 15c. CSP includes worker-src 'self' and Portal UI ignores free-text ?error= / unknown error_code
+    const mock = createInMemorySheetMock();
+    mock.ensureSheet('sht_reg15');
+    const env: BitwardenWorkerEnv = {
+      BW_DB: countingDb,
+      JWT_SECRET: 'reg15-jwt-secret-at-least-32-bytes-long!!',
+      SERVER_ENC_KEY: bytesToBase64(randomBytes(32)),
+      GOOGLE_OAUTH_CLIENT_ID: 'srv-cid',
+      GOOGLE_OAUTH_CLIENT_SECRET: 'srv-csec',
+    };
+    const app = createBitwardenApp({
+      googleFetchImpl: mock.fetchImpl,
+      lockOptions: { delayMs: 5, maxAttempts: 80 },
+    });
+    const req = (path: string, init: RequestInit = {}) => {
+      const headers = new Headers(init.headers);
+      if (!headers.has('CF-Connecting-IP')) headers.set('CF-Connecting-IP', '203.0.113.15');
+      return app.request(`https://pass.idma.dev${path}`, { ...init, headers }, env);
+    };
+
+    const home = await req('/');
+    expect(home.headers.get('Content-Security-Policy')).toContain("worker-src 'self'");
+    expect(home.headers.get('Content-Security-Policy')).not.toContain('unsafe-inline');
+    expect(home.headers.get('X-Frame-Options')).toBe('DENY');
+
+    // Run portal.js in node:vm with spoofed ?error=Phishing -> toast must stay empty!
+    const jsSource = await (await req('/portal/assets/portal.js')).text();
+    const runPortalWithSearch = async (search: string) => {
+      const els = new Map<string, {
+        textContent: string;
+        className: string;
+        value: string;
+        disabled: boolean;
+        checked: boolean;
+        dataset: Record<string, string>;
+        placeholder: string;
+        href: string;
+        classList: { add: (...a: string[]) => void; remove: (...a: string[]) => void; toggle: (c: string, f?: boolean) => void };
+        addEventListener: () => void;
+        replaceChildren: () => void;
+        appendChild: () => void;
+      }>();
+      const getEl = (id: string) => {
+        let el = els.get(id);
+        if (!el) {
+          el = {
+            textContent: '',
+            className: 'toast',
+            value: '',
+            disabled: false,
+            checked: false,
+            dataset: {},
+            placeholder: '',
+            href: '',
+            classList: { add: () => {}, remove: () => {}, toggle: () => {} },
+            addEventListener: () => {},
+            replaceChildren: () => {},
+            appendChild: () => {},
+          };
+          els.set(id, el);
+        }
+        return el;
+      };
+      const context = vm.createContext({
+        console,
+        URLSearchParams,
+        Date,
+        Set,
+        Promise,
+        window: { location: { search, origin: 'https://pass.idma.dev' } },
+        document: {
+          documentElement: { lang: 'en' },
+          getElementById: getEl,
+          querySelectorAll: () => [],
+          createElement: () => getEl('__tmp'),
+          createTextNode: (t: string) => ({ textContent: t }),
+        },
+        localStorage: { getItem: () => null, setItem: () => {} },
+        navigator: { clipboard: { writeText: () => Promise.resolve() } },
+        fetch: async () => new Response(JSON.stringify({ authenticated: false, serverOAuthEnabled: true }), { status: 200 }),
+        confirm: () => true,
+        Worker: undefined,
+      });
+      vm.runInContext(jsSource, context);
+      await new Promise((r) => setTimeout(r, 10));
+      return getEl('toast').textContent;
+    };
+    expect(await runPortalWithSearch('?error=Phishing+Message')).toBe('');
+    expect(await runPortalWithSearch('?error_code=unknown_code')).toBe('');
+    expect(await runPortalWithSearch('?error_code=oauth_browser_mismatch')).toContain('initiating browser');
+    expect(await runPortalWithSearch('?warning_code=oauth_sheet_not_writable_preserved')).toContain('preserved');
+
+    // 15d. Register user, verify 2FA bad key -> 400, disable clears recoveryCodeHash, and >50k cipher -> 413
+    const s1 = await req('/portal/auth/google');
+    const st1 = new URL(s1.headers.get('Location')!).searchParams.get('state')!;
+    const cb1 = await req(`/portal/auth/google/callback?code=c1&state=${st1}`, {
+      headers: { Cookie: extractCookieValue(s1.headers, '__Host-hugo_oauth_bind') },
+    });
+    const portalCookie1 = extractCookieValue(cb1.headers, '__Host-hugo_portal_sid');
+    const csrf1 = ((await (await req('/portal/api/me', { headers: { Cookie: portalCookie1 } })).json()) as { csrfToken: string }).csrfToken;
+    // Open a second portal session to verify disconnect invalidates ALL portal SIDs
+    const s2 = await req('/portal/auth/google');
+    const st2 = new URL(s2.headers.get('Location')!).searchParams.get('state')!;
+    const cb2 = await req(`/portal/auth/google/callback?code=c2&state=${st2}`, {
+      headers: { Cookie: extractCookieValue(s2.headers, '__Host-hugo_oauth_bind') },
+    });
+    const portalCookie2 = extractCookieValue(cb2.headers, '__Host-hugo_portal_sid');
+
+    const sel1 = await req('/portal/api/drive/select-sheet', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://pass.idma.dev',
+        'X-Portal-CSRF': csrf1,
+        Cookie: portalCookie1,
+      },
+      body: JSON.stringify({ spreadsheetId: 'sht_reg15' }),
+    });
+    expect(sel1.status).toBe(200);
+    const { registration } = (await sel1.json()) as { registration: { code: string } };
+    const pw = await deriveBwPbkdf2Hash('Pass15#Strong!', 'alice@gmail.com');
+    expect(
+      (
+        await req('/identity/accounts/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: 'alice@gmail.com',
+            name: registration.code,
+            masterPasswordHash: pw,
+            key: '2.k15',
+            kdf: 0,
+            kdfIterations: 600000,
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // Reject formula/pipe deviceIdentifier
+    const badDevRes = await req('/identity/connect/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'password',
+        username: 'alice@gmail.com',
+        password: pw,
+        deviceIdentifier: '=CMD|calc',
+      }).toString(),
+    });
+    expect(badDevRes.status).toBe(400);
+
+    const loginRes = await req('/identity/connect/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'password',
+        username: 'alice@gmail.com',
+        password: pw,
+        deviceIdentifier: 'dev-reg15',
+      }).toString(),
+    });
+    const { access_token: at1, refresh_token: rt1 } = (await loginRes.json()) as {
+      access_token: string;
+      refresh_token: string;
+    };
+
+    // 2FA: invalid/short client-supplied key returns 400 (never 500)
+    const bad2faKey = await req('/api/two-factor/authenticator', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${at1}` },
+      body: JSON.stringify({ masterPasswordHash: pw, key: 'NOT_BASE32!!', token: '123456' }),
+    });
+    expect(bad2faKey.status).toBe(400);
+    const short2faKey = await req('/api/two-factor/authenticator', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${at1}` },
+      body: JSON.stringify({ masterPasswordHash: pw, key: 'AAAAAAAA', token: '123456' }),
+    });
+    expect(short2faKey.status).toBe(400);
+
+    // Oversized cipher (>50k chars after encryption) rejected with 413 cleanly
+    const hugeNotes = 'A'.repeat(42_000);
+    const hugeRes = await req('/api/ciphers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${at1}` },
+      body: JSON.stringify({ type: 2, name: '2.huge', notes: hugeNotes }),
+    });
+    expect(hugeRes.status).toBe(413);
+
+    // 15e. Refresh token concurrent test: [200, 400], winner sync works BEFORE replay, then replay revokes!
+    const [rf1, rf2] = await Promise.all([
+      req('/identity/connect/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: rt1 }).toString(),
+      }),
+      req('/identity/connect/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: rt1 }).toString(),
+      }),
+    ]);
+    expect([rf1.status, rf2.status].sort()).toEqual([200, 400]);
+    const winner = (rf1.status === 200 ? await rf1.json() : await rf2.json()) as {
+      access_token: string;
+      refresh_token: string;
+    };
+    expect(
+      (await req('/api/sync', { headers: { Authorization: `Bearer ${winner.access_token}` } })).status,
+    ).toBe(200);
+    // Replay old rt1 -> revokes family and records alert visible in /api/audit (email-scoped!)
+    const replayRes = await req('/identity/connect/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: rt1 }).toString(),
+    });
+    expect(replayRes.status).toBe(400);
+    expect(
+      (await req('/api/sync', { headers: { Authorization: `Bearer ${winner.access_token}` } })).status,
+    ).toBe(401);
+
+    // Re-login to inspect /api/audit -> sees TOKEN_REFRESH_REUSE_DETECTED!
+    const relogin = await req('/identity/connect/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'password',
+        username: 'alice@gmail.com',
+        password: pw,
+        deviceIdentifier: 'dev-reg15',
+      }).toString(),
+    });
+    const { access_token: at2 } = (await relogin.json()) as { access_token: string };
+    const auditRes = await req('/api/audit', { headers: { Authorization: `Bearer ${at2}` } });
+    const auditBody = (await auditRes.json()) as { entries: Array<{ event: string }>; source: string };
+    expect(auditBody.source).toBe('d1_hash_chain');
+    expect(auditBody.entries.some((e) => e.event === 'TOKEN_REFRESH_REUSE_DETECTED')).toBe(true);
+
+    // 15f. Disconnect invalidates BOTH portal SIDs and blocks silent rebind without Master Password
+    const discRes = await req('/portal/api/disconnect', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://pass.idma.dev',
+        'X-Portal-CSRF': csrf1,
+        Cookie: portalCookie1,
+      },
+      body: JSON.stringify({ confirm: true }),
+    });
+    expect(discRes.status).toBe(200);
+    const otherSidCheck = await req('/portal/api/me', { headers: { Cookie: portalCookie2 } });
+    expect(((await otherSidCheck.json()) as { authenticated: boolean }).authenticated).toBe(false);
+
+    // Re-login to Portal & attempt reconnecting sht_reg15 WITHOUT Master Password -> 403!
+    const s3 = await req('/portal/auth/google');
+    const st3 = new URL(s3.headers.get('Location')!).searchParams.get('state')!;
+    const cb3 = await req(`/portal/auth/google/callback?code=c3&state=${st3}`, {
+      headers: { Cookie: extractCookieValue(s3.headers, '__Host-hugo_oauth_bind') },
+    });
+    const portalCookie3 = extractCookieValue(cb3.headers, '__Host-hugo_portal_sid');
+    const me3 = (await (await req('/portal/api/me', { headers: { Cookie: portalCookie3 } })).json()) as {
+      csrfToken: string;
+      disconnectedVault: boolean;
+    };
+    expect(me3.disconnectedVault).toBe(true);
+    const silentRebind = await req('/portal/api/drive/select-sheet', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://pass.idma.dev',
+        'X-Portal-CSRF': me3.csrfToken,
+        Cookie: portalCookie3,
+      },
+      body: JSON.stringify({ spreadsheetId: 'sht_reg15' }),
+    });
+    expect(silentRebind.status).toBe(403);
+
+    // Reconnecting WITH valid Master Password succeeds!
+    const verifiedRebind = await req('/portal/api/drive/select-sheet', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://pass.idma.dev',
+        'X-Portal-CSRF': me3.csrfToken,
+        Cookie: portalCookie3,
+      },
+      body: JSON.stringify({ spreadsheetId: 'sht_reg15', masterPasswordHash: pw }),
+    });
+    expect(verifiedRebind.status).toBe(200);
+
+    // 15g. Google Sheets 401 single-retry + getUserById blank col C fails closed
+    const pem = await generateMockSaPem();
+    let sheetCallCount = 0;
+    const retryAdapter = new GoogleSheetsBitwardenAdapter({
+      serviceAccountEmail: 'sa@test.iam.gserviceaccount.com',
+      privateKeyPem: pem,
+      spreadsheetId: 'sht_401',
+      kv,
+      serverEncKey: env.SERVER_ENC_KEY,
+      fetchImpl: async (input) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === 'https://oauth2.googleapis.com/token') {
+          return new Response(JSON.stringify({ access_token: 'tok-fresh', expires_in: 3600 }), { status: 200 });
+        }
+        sheetCallCount += 1;
+        if (sheetCallCount === 1) {
+          return new Response('Unauthorized', { status: 401 });
+        }
+        return new Response(JSON.stringify({ values: [['u-blank', '2026-01-01', '']] }), { status: 200 });
+      },
+    });
+    await expect(retryAdapter.getUserById('u-blank')).rejects.toThrow(StorageIntegrityError);
+    expect(sheetCallCount).toBe(2);
+  });
+
+  it('16. Enforces shared-Sheet audit isolation, refresh 503 rollback, XFF ignore + verify-password RL, 2FA recovery clear, maintenance audit freeze, and KDF Worker protocol', async () => {
+    // 16a. Shared-Sheet /api/audit fallback path isolates entries strictly per user email hash
+    const sharedEnv: BitwardenWorkerEnv = {
+      JWT_SECRET: 'reg16-shared-jwt-secret-32-bytes-long!!',
+      SERVER_ENC_KEY: bytesToBase64(randomBytes(32)),
+    };
+    const sharedStorage = new MemoryBitwardenStorage(sharedEnv.SERVER_ENC_KEY);
+    const baseKv = new MemoryKVStore();
+    const kvNoChain = {
+      get: baseKv.get.bind(baseKv),
+      put: baseKv.put.bind(baseKv),
+      delete: baseKv.delete.bind(baseKv),
+      putIfAbsent: baseKv.putIfAbsent.bind(baseKv),
+      compareAndSwap: baseKv.compareAndSwap.bind(baseKv),
+      consumeOnce: baseKv.consumeOnce.bind(baseKv),
+      incrementRateLimit: baseKv.incrementRateLimit.bind(baseKv),
+      getRateLimit: baseKv.getRateLimit.bind(baseKv),
+      resetRateLimit: baseKv.resetRateLimit.bind(baseKv),
+      list: baseKv.list.bind(baseKv),
+    };
+    const sharedApp = createBitwardenApp({
+      kvFactory: () => kvNoChain,
+      storageFactory: () => sharedStorage,
+    });
+    const alicePw = await deriveBwPbkdf2Hash('Alice16#Strong!', 'alice@example.com');
+    const bobPw = await deriveBwPbkdf2Hash('Bob16#Strong!', 'bob@example.com');
+    expect(
+      (
+        await sharedApp.request(
+          'https://pass.idma.dev/identity/accounts/register',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.20' },
+            body: JSON.stringify({
+              email: 'alice@example.com',
+              masterPasswordHash: alicePw,
+              key: '2.a16',
+              kdf: 0,
+              kdfIterations: 600000,
+            }),
+          },
+          sharedEnv,
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await sharedApp.request(
+          'https://pass.idma.dev/identity/accounts/register',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.21' },
+            body: JSON.stringify({
+              email: 'bob@example.com',
+              masterPasswordHash: bobPw,
+              key: '2.b16',
+              kdf: 0,
+              kdfIterations: 600000,
+            }),
+          },
+          sharedEnv,
+        )
+      ).status,
+    ).toBe(200);
+    const bobLogin = await sharedApp.request(
+      'https://pass.idma.dev/identity/connect/token',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'CF-Connecting-IP': '203.0.113.21' },
+        body: new URLSearchParams({
+          grant_type: 'password',
+          username: 'bob@example.com',
+          password: bobPw,
+          deviceIdentifier: 'dev-bob16',
+        }).toString(),
+      },
+      sharedEnv,
+    );
+    expect(bobLogin.status).toBe(200);
+    const { access_token: bobAt } = (await bobLogin.json()) as { access_token: string };
+    const aliceHash = await pseudonymizeEmail('alice@example.com');
+    const bobHash = await pseudonymizeEmail('bob@example.com');
+    const bobAuditRes = await sharedApp.request(
+      'https://pass.idma.dev/api/audit',
+      { headers: { Authorization: `Bearer ${bobAt}`, 'CF-Connecting-IP': '203.0.113.21' } },
+      sharedEnv,
+    );
+    expect(bobAuditRes.status).toBe(200);
+    const bobAudit = (await bobAuditRes.json()) as {
+      source: string;
+      entries: Array<{ detail?: string }>;
+    };
+    expect(bobAudit.source).toBe('sheet');
+    expect(bobAudit.entries.length).toBeGreaterThan(0);
+    expect(bobAudit.entries.every((e) => (e.detail ?? '').startsWith(bobHash))).toBe(true);
+    expect(bobAudit.entries.some((e) => (e.detail ?? '').includes(aliceHash))).toBe(false);
+
+    // 16b. Refresh token transient 503 rolls back rotating -> active so retrying same RT succeeds
+    const sqlite = new RealSqliteD1Database();
+    const pem = await generateMockSaPem();
+    const mock = createInMemorySheetMock();
+    mock.ensureSheet('sht_reg16');
+    let failNextUsersRead = false;
+    let auditAppendCount = 0;
+    const wrappedFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('BW_AuditLogs') && method === 'POST') {
+        auditAppendCount += 1;
+      }
+      if (failNextUsersRead && method === 'GET' && url.includes('/values/BW_Users')) {
+        failNextUsersRead = false;
+        return new Response('Service Unavailable', { status: 503 });
+      }
+      return mock.fetchImpl(input, init);
+    };
+    const env: BitwardenWorkerEnv = {
+      BW_DB: sqlite,
+      JWT_SECRET: 'reg16-sqlite-jwt-secret-32-bytes-long!!',
+      SERVER_ENC_KEY: bytesToBase64(randomBytes(32)),
+      STORAGE_MODE: 'google-sheets',
+      ENCRYPT_SHEET_AT_REST: 'true',
+      GOOGLE_SERVICE_ACCOUNT_EMAIL: 'sa@test.iam.gserviceaccount.com',
+      GOOGLE_PRIVATE_KEY: pem,
+      GOOGLE_SPREADSHEET_ID: 'sht_reg16',
+    };
+    const app = createBitwardenApp({
+      googleFetchImpl: wrappedFetch,
+      lockOptions: { delayMs: 5, maxAttempts: 80 },
+    });
+    const pw = await deriveBwPbkdf2Hash('Pass16#Strong!', 'carol@example.com');
+    expect(
+      (
+        await app.request(
+          'https://pass.idma.dev/identity/accounts/register',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.30' },
+            body: JSON.stringify({
+              email: 'carol@example.com',
+              masterPasswordHash: pw,
+              key: '2.c16',
+              kdf: 0,
+              kdfIterations: 600000,
+            }),
+          },
+          env,
+        )
+      ).status,
+    ).toBe(200);
+    const loginRes = await app.request(
+      'https://pass.idma.dev/identity/connect/token',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'CF-Connecting-IP': '203.0.113.30' },
+        body: new URLSearchParams({
+          grant_type: 'password',
+          username: 'carol@example.com',
+          password: pw,
+          deviceIdentifier: 'dev-carol16',
+        }).toString(),
+      },
+      env,
+    );
+    expect(loginRes.status).toBe(200);
+    const { access_token: at16, refresh_token: rt16 } = (await loginRes.json()) as {
+      access_token: string;
+      refresh_token: string;
+    };
+
+    failNextUsersRead = true;
+    const rf503 = await app.request(
+      'https://pass.idma.dev/identity/connect/token',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'CF-Connecting-IP': '203.0.113.30' },
+        body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: rt16 }).toString(),
+      },
+      env,
+    );
+    expect(rf503.status).toBe(503);
+    expect(rf503.headers.get('Retry-After')).toBeTruthy();
+
+    const rfRetry = await app.request(
+      'https://pass.idma.dev/identity/connect/token',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'CF-Connecting-IP': '203.0.113.30' },
+        body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: rt16 }).toString(),
+      },
+      env,
+    );
+    expect(rfRetry.status).toBe(200);
+    const { access_token: atAfterRetry } = (await rfRetry.json()) as { access_token: string };
+    expect(
+      (
+        await app.request('https://pass.idma.dev/api/sync', {
+          headers: { Authorization: `Bearer ${atAfterRetry}`, 'CF-Connecting-IP': '203.0.113.30' },
+        }, env)
+      ).status,
+    ).toBe(200);
+
+    // 16c. disableTwoFactor clears recoveryCodeHash (subsequent /api/two-factor/recover fails 400)
+    const getAuth = await app.request(
+      'https://pass.idma.dev/api/two-factor/get-authenticator',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${atAfterRetry}`,
+          'CF-Connecting-IP': '203.0.113.31',
+        },
+        body: JSON.stringify({ masterPasswordHash: pw }),
+      },
+      env,
+    );
+    expect(getAuth.status).toBe(200);
+    const { key: totpSecret } = (await getAuth.json()) as { key: string };
+    const { code: totpCode } = generateTotpCode(totpSecret);
+    const enableRes = await app.request(
+      'https://pass.idma.dev/api/two-factor/authenticator',
+      {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${atAfterRetry}`,
+          'CF-Connecting-IP': '203.0.113.31',
+        },
+        body: JSON.stringify({ masterPasswordHash: pw, key: totpSecret, token: totpCode }),
+      },
+      env,
+    );
+    expect(enableRes.status).toBe(200);
+    const getRecoverRes = await app.request(
+      'https://pass.idma.dev/api/two-factor/get-recover',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${atAfterRetry}`,
+          'CF-Connecting-IP': '203.0.113.31',
+        },
+        body: JSON.stringify({ masterPasswordHash: pw }),
+      },
+      env,
+    );
+    expect(getRecoverRes.status).toBe(200);
+    const { code: recoveryCode } = (await getRecoverRes.json()) as { code: string };
+    const disableRes = await app.request(
+      'https://pass.idma.dev/api/two-factor/disable',
+      {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${atAfterRetry}`,
+          'CF-Connecting-IP': '203.0.113.31',
+        },
+        body: JSON.stringify({ masterPasswordHash: pw, type: 0 }),
+      },
+      env,
+    );
+    expect(disableRes.status).toBe(200);
+    const recoverAfterDisable = await app.request(
+      'https://pass.idma.dev/api/two-factor/recover',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.32' },
+        body: JSON.stringify({
+          email: 'carol@example.com',
+          masterPasswordHash: pw,
+          recoveryCode,
+        }),
+      },
+      env,
+    );
+    expect(recoverAfterDisable.status).toBe(400);
+
+    // 16d. X-Forwarded-For ignored in production & rate limiting triggers 429 on /api/accounts/verify-password
+    let saw429 = false;
+    for (let i = 0; i < 12; i++) {
+      const vpRes = await app.request(
+        'https://pass.idma.dev/api/accounts/verify-password',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${atAfterRetry}`,
+            'X-Forwarded-For': `198.51.100.${i + 1}`,
+          },
+          body: JSON.stringify({ masterPasswordHash: bytesToBase64(randomBytes(32)) }),
+        },
+        env,
+      );
+      if (vpRes.status === 429) {
+        expect(vpRes.headers.get('Retry-After')).toBeTruthy();
+        saw429 = true;
+        break;
+      }
+      expect(vpRes.status).toBe(400);
+    }
+    expect(saw429).toBe(true);
+
+    // 16e. MAINTENANCE_READ_ONLY=true failed login does NOT append BW_AuditLogs to Sheet
+    auditAppendCount = 0;
+    const maintEnv: BitwardenWorkerEnv = { ...env, MAINTENANCE_READ_ONLY: 'true' };
+    const maintFailLogin = await app.request(
+      'https://pass.idma.dev/identity/connect/token',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'CF-Connecting-IP': '203.0.113.50' },
+        body: new URLSearchParams({
+          grant_type: 'password',
+          username: 'carol@example.com',
+          password: bytesToBase64(randomBytes(32)),
+          deviceIdentifier: 'dev-maint16',
+        }).toString(),
+      },
+      maintEnv,
+    );
+    expect(maintFailLogin.status).toBe(400);
+    expect(auditAppendCount).toBe(0);
+
+    // 16f. KDF Web Worker protocol inside node:vm matches deriveBwPbkdf2Hash
+    let posted: { id: number; hash?: string; error?: string } | null = null;
+    const workerSelf: {
+      onmessage?: (ev: { data: unknown }) => Promise<void>;
+      postMessage: (msg: { id: number; hash?: string; error?: string }) => void;
+    } = {
+      postMessage: (msg) => {
+        posted = msg;
+      },
+    };
+    const workerCtx = vm.createContext({
+      document: undefined,
+      self: workerSelf,
+      crypto: globalThis.crypto,
+      TextEncoder,
+      Uint8Array,
+      Uint32Array,
+      DataView,
+      ArrayBuffer,
+      BigInt,
+      Promise,
+      Error,
+      Number,
+      String,
+      Object,
+      Math,
+      Date,
+      btoa,
+      setTimeout,
+      clearTimeout,
+    });
+    vm.runInContext(PORTAL_KDF_JS, workerCtx);
+    expect(typeof workerSelf.onmessage).toBe('function');
+    await workerSelf.onmessage!({
+      data: {
+        id: 42,
+        masterPassword: 'Pass15#Strong!',
+        email: 'alice@gmail.com',
+        params: { kdf: 0, kdfIterations: 600000 },
+      },
+    });
+    const expectedHash = await deriveBwPbkdf2Hash('Pass15#Strong!', 'alice@gmail.com');
+    expect(posted).toEqual({ id: 42, hash: expectedHash });
   });
 });

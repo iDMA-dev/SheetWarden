@@ -48,7 +48,10 @@ export interface KVStore {
   getRateLimit(key: string, nowMs?: number): Promise<RateLimitStateResult | null>;
   resetRateLimit(key: string): Promise<void>;
   appendAuditChain?(entry: SecurityAuditChainInput): Promise<void>;
-  listAuditChain?(limit?: number): Promise<SecurityAuditChainRecord[]>;
+  listAuditChain?(
+    limit?: number,
+    options?: { subjectHash?: string },
+  ): Promise<SecurityAuditChainRecord[]>;
 }
 
 export interface D1PreparedStatementLike {
@@ -105,11 +108,20 @@ export interface UserStorageBinding {
   updatedAt: string;
 }
 
+export interface DisconnectedVaultRecord {
+  email: string;
+  googleSub?: string;
+  userId: string;
+  lastSpreadsheetId: string;
+  disconnectedAt: string;
+}
+
 export interface PortalSessionRecord {
   sessionId: string;
   email: string;
   googleSub?: string;
   csrfToken: string;
+  portalGeneration?: number;
   oauthClientId?: string;
   encryptedOAuthClientSecret?: string;
   encryptedRefreshToken: string;
@@ -221,6 +233,9 @@ export interface RefreshTokenIndexRecord {
   userId: string;
   deviceIdentifier: string;
   tokenFamilyId: string;
+  state?: 'active' | 'rotating';
+  rotateNonce?: string;
+  leaseUntil?: number;
 }
 
 export interface BwAuditEntry {

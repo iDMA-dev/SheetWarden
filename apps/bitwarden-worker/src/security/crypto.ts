@@ -6,7 +6,8 @@ import {
   bytesToBase64Url,
   constantTimeEqualStrings,
   decryptAesGcm,
-  encryptAesGcm,
+  decryptAesGcmWithKey,
+  encryptAesGcmWithKey,
   randomBytes,
   toBufferSource,
   utf8ToBytes,
@@ -16,6 +17,8 @@ import {
 const SERVER_PBKDF2_ITERATIONS = 100_000;
 const DEFAULT_KEY_ID = 'k1';
 const HKDF_SALT = utf8ToBytes('hugo-bw:hkdf:v2');
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+const purposeKeyCache = new WeakMap<ServerKeyring, Map<string, CryptoKey>>();
 
 export type EncryptionPurpose =
   | 'sheet'
@@ -156,13 +159,56 @@ function derivePurposeKey(masterKey: Uint8Array, purpose: EncryptionPurpose): Ui
   return hkdf(sha256, masterKey, HKDF_SALT, utf8ToBytes(`purpose:${purpose}`), 32);
 }
 
+async function getCachedPurposeCryptoKey(
+  keyring: ServerKeyring,
+  kid: string,
+  purpose: EncryptionPurpose,
+  usage: KeyUsage,
+  cacheable: boolean,
+): Promise<CryptoKey> {
+  const cacheKey = `${kid}:${purpose}:${usage}`;
+  if (cacheable) {
+    const existingMap = purposeKeyCache.get(keyring);
+    const hit = existingMap?.get(cacheKey);
+    if (hit) return hit;
+  }
+
+  const masterKey = keyring.keys.get(kid);
+  if (!masterKey) {
+    throw new Error(`Unknown encryption key version: ${kid}`);
+  }
+  const derivedKey = derivePurposeKey(masterKey, purpose);
+  let cryptoKey: CryptoKey;
+  try {
+    cryptoKey = await crypto.subtle.importKey(
+      'raw',
+      toBufferSource(derivedKey),
+      { name: 'AES-GCM', length: 256 },
+      false,
+      [usage],
+    );
+  } finally {
+    derivedKey.fill(0);
+  }
+
+  if (cacheable) {
+    let map = purposeKeyCache.get(keyring);
+    if (!map) {
+      map = new Map<string, CryptoKey>();
+      purposeKeyCache.set(keyring, map);
+    }
+    map.set(cacheKey, cryptoKey);
+  }
+  return cryptoKey;
+}
+
 export function isEncryptedEnvelope(value: string): boolean {
   return value.startsWith('v2.gcm.') || value.startsWith('v1.gcm.');
 }
 
 /**
  * Encrypts plaintext at rest using key-versioned `v2.gcm.<kid>.<iv>.<ct>` format
- * and HKDF purpose separation.
+ * and HKDF purpose separation. Caches derived CryptoKey per ServerKeyring instance.
  */
 export async function encryptAtRest(
   keyInput: ServerEncKeyInput,
@@ -170,24 +216,25 @@ export async function encryptAtRest(
   aad: string,
   purpose: EncryptionPurpose = 'sheet',
 ): Promise<string> {
+  const cacheable = typeof keyInput !== 'string';
   const keyring = resolveKeyring(keyInput);
-  const masterKey = keyring.keys.get(keyring.activeId);
-  if (!masterKey) {
+  if (!keyring.keys.has(keyring.activeId)) {
     throw new Error(`Missing active encryption key '${keyring.activeId}'`);
   }
-  const derivedKey = derivePurposeKey(masterKey, purpose);
-  try {
-    const v1 = await encryptAesGcm(derivedKey, utf8ToBytes(plaintext), aad);
-    // encryptAesGcm returns "v1.gcm.<iv>.<ct>"
-    return `v2.gcm.${keyring.activeId}.${v1.slice('v1.gcm.'.length)}`;
-  } finally {
-    derivedKey.fill(0);
-  }
+  const cryptoKey = await getCachedPurposeCryptoKey(
+    keyring,
+    keyring.activeId,
+    purpose,
+    'encrypt',
+    cacheable,
+  );
+  const v1 = await encryptAesGcmWithKey(cryptoKey, utf8ToBytes(plaintext), aad);
+  return `v2.gcm.${keyring.activeId}.${v1.slice('v1.gcm.'.length)}`;
 }
 
 /**
  * Decrypts `v2.gcm.<kid>.<iv>.<ct>` (HKDF purpose-separated) or legacy `v1.gcm.<iv>.<ct>`.
- * Never falls back to plaintext.
+ * Never falls back to plaintext. Caches derived CryptoKey per ServerKeyring instance.
  */
 export async function decryptAtRest(
   keyInput: ServerEncKeyInput,
@@ -198,6 +245,7 @@ export async function decryptAtRest(
   if (typeof ciphertext !== 'string' || !ciphertext) {
     throw new Error('Ciphertext must be a non-empty string');
   }
+  const cacheable = typeof keyInput !== 'string';
   const keyring = resolveKeyring(keyInput);
 
   if (ciphertext.startsWith('v2.gcm.')) {
@@ -211,17 +259,15 @@ export async function decryptAtRest(
     if (!kid || !ivB64 || !ctB64) {
       throw new Error('Malformed v2 ciphertext envelope components');
     }
-    const masterKey = keyring.keys.get(kid);
-    if (!masterKey) {
-      throw new Error(`Unknown encryption key version: ${kid}`);
-    }
-    const derivedKey = derivePurposeKey(masterKey, purpose);
-    try {
-      const decrypted = await decryptAesGcm(derivedKey, `v1.gcm.${ivB64}.${ctB64}`, aad);
-      return new TextDecoder('utf-8', { fatal: true }).decode(decrypted);
-    } finally {
-      derivedKey.fill(0);
-    }
+    const cryptoKey = await getCachedPurposeCryptoKey(
+      keyring,
+      kid,
+      purpose,
+      'decrypt',
+      cacheable,
+    );
+    const decrypted = await decryptAesGcmWithKey(cryptoKey, `v1.gcm.${ivB64}.${ctB64}`, aad);
+    return utf8Decoder.decode(decrypted);
   }
 
   if (ciphertext.startsWith('v1.gcm.')) {
@@ -229,7 +275,7 @@ export async function decryptAtRest(
     for (const masterKey of keyring.keys.values()) {
       try {
         const decrypted = await decryptAesGcm(masterKey, ciphertext, aad);
-        return new TextDecoder('utf-8', { fatal: true }).decode(decrypted);
+        return utf8Decoder.decode(decrypted);
       } catch (err) {
         lastError = err;
       }

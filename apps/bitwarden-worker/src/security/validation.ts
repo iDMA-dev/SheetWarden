@@ -205,7 +205,11 @@ export const ConnectTokenFormSchema = z
     username: z.string().trim().max(254).optional(),
     password: z.string().max(1024).optional(),
     refresh_token: z.string().max(512).optional(),
-    deviceidentifier: z.string().trim().max(128).optional(),
+    deviceidentifier: z
+      .string()
+      .trim()
+      .regex(/^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,127}$/, 'Invalid deviceIdentifier format')
+      .optional(),
     devicename: z.string().trim().max(128).optional(),
     devicetype: z
       .string()

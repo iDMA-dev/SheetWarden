@@ -23,6 +23,14 @@ export async function pseudonymizeEmail(
   return `usr:${digest.slice(0, 12)}`;
 }
 
+export function sanitizeAuditCell(input: string, maxLen = 200): string {
+  const cleaned = input.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim().slice(0, maxLen);
+  if (/^[=+\-@]/.test(cleaned)) {
+    return ` ${cleaned}`.slice(0, maxLen);
+  }
+  return cleaned;
+}
+
 export async function recordSecurityAudit(params: {
   kv: KVStore;
   storage?: BitwardenStorageAdapter | null;
@@ -38,7 +46,10 @@ export async function recordSecurityAudit(params: {
   const subjectHash = params.subjectEmailOrId
     ? await pseudonymizeEmail(params.subjectEmailOrId, params.saltSeed)
     : 'usr:anonymous';
-  const safeDetail = params.detail ? redactSensitiveText(params.detail).slice(0, 200) : undefined;
+  const safeDeviceId = sanitizeAuditCell(params.deviceId || 'unknown', 128);
+  const safeDetail = params.detail
+    ? sanitizeAuditCell(redactSensitiveText(params.detail), 200)
+    : undefined;
 
   if (params.kv.appendAuditChain) {
     try {
@@ -46,7 +57,7 @@ export async function recordSecurityAudit(params: {
         timestamp,
         event: params.event,
         subjectHash,
-        deviceId: params.deviceId,
+        deviceId: safeDeviceId,
         ipHash: params.ipHash,
         status: params.status,
         detail: safeDetail,
@@ -64,7 +75,7 @@ export async function recordSecurityAudit(params: {
       await params.storage.appendAuditLog({
         timestamp,
         event: params.event,
-        deviceId: params.deviceId,
+        deviceId: safeDeviceId,
         ipHash: params.ipHash,
         status: params.status,
         detail: safeDetail ? `${subjectHash} ${safeDetail}` : subjectHash,

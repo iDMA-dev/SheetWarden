@@ -1,5 +1,6 @@
 import { Hono, type Context } from 'hono';
 import {
+  base32ToBytes,
   constantTimeEqualStrings,
   generateTotpSecret,
   hashRecoveryCode,
@@ -8,9 +9,11 @@ import {
 import {
   consumeRegistrationCodeAtomically,
   deleteRegistrationCode,
+  disconnectedVaultKey,
   formatPortalUpstreamError,
   getActiveRegistrationCode,
   getClientIpHash,
+  getDisconnectedVault,
   getUserStorageBinding,
   isEmailAllowedForPortal,
   normalizeRegistrationCode,
@@ -117,7 +120,7 @@ import {
   serializeSync,
 } from './serializers.js';
 import { D1KVStore } from './storage/d1-kv.js';
-import { StorageIntegrityError } from './storage/errors.js';
+import { SheetCellLimitError, StorageIntegrityError } from './storage/errors.js';
 import { GoogleSheetsBitwardenAdapter } from './storage/google-sheets.js';
 import type { BitwardenStorageAdapter } from './storage/interface.js';
 import type {
@@ -209,10 +212,29 @@ async function assertActiveSheetBinding(
 ): Promise<void> {
   if (storage instanceof GoogleSheetsBitwardenAdapter) {
     const latest = await getUserStorageBinding(kv, userEmail);
+    if (storage.getAuthMode() === 'oauth-refresh') {
+      if (!latest || latest.spreadsheetId !== storage.getSpreadsheetId()) {
+        throw new VaultStorageReboundError();
+      }
+      return;
+    }
     if (latest && latest.spreadsheetId !== storage.getSpreadsheetId()) {
       throw new VaultStorageReboundError();
     }
   }
+}
+
+function isTransientSheetsError(err: unknown): boolean {
+  if (err instanceof StorageIntegrityError || err instanceof SheetCellLimitError) {
+    return false;
+  }
+  if (err instanceof Error) {
+    if (err.name === 'AbortError' || err.name === 'TimeoutError') return true;
+    if (/Google Sheets API error \((?:429|5\d\d)\)/.test(err.message)) return true;
+    if (/Google OAuth refresh failed \(5\d\d\)/.test(err.message)) return true;
+    if (/fetch failed|network|ECONNRESET|ETIMEDOUT/i.test(err.message)) return true;
+  }
+  return false;
 }
 
 function bwError(message: string, validationErrors?: Record<string, string[]>) {
@@ -428,6 +450,11 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
         ? c.json({ error: err.message }, 400)
         : c.json(bwError(err.message), 400);
     }
+    if (err instanceof SheetCellLimitError) {
+      return pathname.startsWith('/portal/')
+        ? c.json({ error: err.message }, 413)
+        : c.json(bwError(err.message), 413);
+    }
     if (err instanceof StorageIntegrityError) {
       return pathname.startsWith('/portal/')
         ? c.json({ error: 'Storage integrity verification failed' }, 500)
@@ -530,7 +557,11 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
       c.header('Strict-Transport-Security', 'max-age=63072000; includeSubDomains; preload');
     }
     c.header('X-Content-Type-Options', 'nosniff');
+    c.header('X-Frame-Options', 'DENY');
     c.header('Referrer-Policy', 'no-referrer');
+    if (!c.res.headers.has('Content-Security-Policy')) {
+      c.header('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+    }
     if (!pathname.startsWith('/portal/assets/')) {
       c.header('Cache-Control', 'no-store');
     }
@@ -656,6 +687,13 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
         fetchImpl: options.googleFetchImpl,
       });
       return { storage, binding };
+    }
+
+    if (!binding && email) {
+      const disconnected = await getDisconnectedVault(kv, email);
+      if (disconnected?.userId) {
+        throw new StorageNotConnectedError(c.get('trustedBaseUrl'));
+      }
     }
 
     if (
@@ -1170,9 +1208,30 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
 
     return withLockedStorage(
       kv,
-      { extraKeys: [`bw:lock:register:${email}`] },
+      { email, extraKeys: [`bw:lock:register:${email}`] },
       storage,
       async (storage) => {
+        const [freshBinding, disconnectedRec] = await Promise.all([
+          getUserStorageBinding(kv, email),
+          getDisconnectedVault(kv, email),
+        ]);
+        if (disconnectedRec?.userId) {
+          return c.json(
+            bwError(
+              `This vault was disconnected and requires owner verification on ${c.get('trustedBaseUrl')}/ before rebinding.`,
+            ),
+            409,
+          );
+        }
+        if (binding) {
+          if (!freshBinding || freshBinding.spreadsheetId !== binding.spreadsheetId) {
+            throw new VaultStorageReboundError();
+          }
+        } else if (freshBinding) {
+          throw new VaultStorageReboundError();
+        }
+        const activeBinding = freshBinding;
+
         await storage.ensureSchema();
         if (await storage.getUserByEmail(email)) {
           console.warn('[sheetwarden register 400]', 'already_registered');
@@ -1180,7 +1239,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
         }
 
         const ipHash = await getIpHash(c);
-        if (binding) {
+        if (activeBinding) {
           const regBuckets = await makeAuthBuckets('reg', ipHash, email, {
             ipMax: 15,
             acctMax: 15,
@@ -1315,15 +1374,16 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
 
         await storage.saveUser(user);
         await kv.put(`bw:revision_date:${user.id}`, String(nowMs));
-        if (binding) {
+        if (activeBinding) {
           await saveUserStorageBinding(kv, {
-            ...binding,
+            ...activeBinding,
             userId: user.id,
             updatedAt: nowIso,
           });
         } else {
           await kv.put(`bw:binding:uid:${user.id}`, email);
         }
+        await kv.delete(disconnectedVaultKey(email));
 
         await recordSecurityAudit({
           kv,
@@ -1430,6 +1490,20 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
     const deviceType = Number(form.devicetype ?? '0') || 0;
 
     if (grantType === 'refresh_token') {
+      const refreshRl = await consumeRateLimitBucket(
+        kv,
+        `bw:rl:refresh:ip:${ipHash}`,
+        60,
+        RATE_LIMIT_WINDOW_SEC,
+      );
+      if (!refreshRl.allowed) {
+        c.header('Retry-After', String(refreshRl.retryAfterSeconds));
+        return c.json(
+          { error: 'invalid_grant', error_description: 'Too many refresh requests.' },
+          429,
+        );
+      }
+
       const incomingRefresh = form.refresh_token ?? '';
       if (!incomingRefresh) {
         return c.json(
@@ -1439,9 +1513,10 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
       }
 
       const incomingHash = await sha256Base64Url(incomingRefresh);
-      const claimedIndexRaw = await kv.consumeOnce(refreshTokenIndexKey(incomingHash));
+      const rtKey = refreshTokenIndexKey(incomingHash);
+      const rawIndex = await kv.get(rtKey);
 
-      if (!claimedIndexRaw) {
+      if (!rawIndex) {
         // Check if this was a previously rotated refresh token -> REUSE DETECTED!
         const usedMetaRaw = await kv.get(refreshTokenUsedKey(incomingHash));
         if (usedMetaRaw) {
@@ -1454,10 +1529,12 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
               usedIdx.tokenFamilyId,
               DEVICE_TTL_SEC,
             );
+            const subjectEmail =
+              (await resolveEmailByUserId(kv, usedIdx.userId)) ?? usedIdx.userId;
             await recordSecurityAudit({
               kv,
               event: 'TOKEN_REFRESH_REUSE_DETECTED',
-              subjectEmailOrId: usedIdx.userId,
+              subjectEmailOrId: subjectEmail,
               deviceId: usedIdx.deviceIdentifier,
               ipHash,
               status: 'ALERT',
@@ -1470,19 +1547,61 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
         return c.json({ error: 'invalid_grant' }, 400);
       }
 
-      const idx = parseRefreshTokenIndex(claimedIndexRaw);
+      const idx = parseRefreshTokenIndex(rawIndex);
       if (!idx) {
         return c.json({ error: 'invalid_grant' }, 400);
       }
 
+      const nowClaimMs = Date.now();
+      if (
+        idx.state === 'rotating' &&
+        typeof idx.leaseUntil === 'number' &&
+        nowClaimMs < idx.leaseUntil
+      ) {
+        // Another concurrent refresh is currently rotating this token; reject without revoking winner
+        return c.json({ error: 'invalid_grant' }, 400);
+      }
+
+      const activeIndexObj: RefreshTokenIndexRecord = {
+        userId: idx.userId,
+        deviceIdentifier: idx.deviceIdentifier,
+        tokenFamilyId: idx.tokenFamilyId,
+        state: 'active',
+      };
+      const rotatingRec: RefreshTokenIndexRecord = {
+        userId: idx.userId,
+        deviceIdentifier: idx.deviceIdentifier,
+        tokenFamilyId: idx.tokenFamilyId,
+        state: 'rotating',
+        rotateNonce: generateRandomToken(16),
+        leaseUntil: nowClaimMs + 15_000,
+      };
+      const rotatingJson = JSON.stringify(rotatingRec);
+      const activeJson = JSON.stringify(activeIndexObj);
+
+      const claimed = await kv.compareAndSwap(rtKey, rawIndex, rotatingJson, {
+        expirationTtl: DEVICE_TTL_SEC,
+      });
+      if (!claimed) {
+        return c.json({ error: 'invalid_grant' }, 400);
+      }
+
+      const rollbackRotatingToActive = async () => {
+        await kv.compareAndSwap(rtKey, rotatingJson, activeJson, {
+          expirationTtl: DEVICE_TTL_SEC,
+        });
+      };
+
       const dKey = deviceRecordKey(idx.userId, idx.deviceIdentifier);
       const rawDevice = await kv.get(dKey);
       if (!rawDevice) {
+        await kv.compareAndSwap(rtKey, rotatingJson, null);
         return c.json({ error: 'invalid_grant' }, 400);
       }
       const device = JSON.parse(rawDevice) as BwDeviceRecord;
       if (device.tokenFamilyId !== idx.tokenFamilyId) {
         // A newer login superseded this device's token family; reject stale token without revoking the new session.
+        await kv.compareAndSwap(rtKey, rotatingJson, null);
         return c.json({ error: 'invalid_grant' }, 400);
       }
       if (
@@ -1492,6 +1611,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
         !constantTimeEqualStrings(incomingHash, device.refreshTokenHash)
       ) {
         await revokeDeviceFamilyIfMatching(kv, dKey, idx.tokenFamilyId, DEVICE_TTL_SEC);
+        await kv.compareAndSwap(rtKey, rotatingJson, null);
         return c.json({ error: 'invalid_grant' }, 400);
       }
 
@@ -1499,11 +1619,31 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
       try {
         storage = (await resolveStorage(c, { userId: device.userId })).storage;
       } catch {
+        await kv.compareAndSwap(rtKey, rotatingJson, null);
         return c.json({ error: 'invalid_grant' }, 400);
       }
-      const user = await storage.getUserById(device.userId);
+      let user: BwUserRecord | null;
+      try {
+        user = await storage.getUserById(device.userId);
+      } catch (err) {
+        if (isTransientSheetsError(err)) {
+          await rollbackRotatingToActive();
+          const is429 = err instanceof Error && /429/.test(err.message);
+          c.header('Retry-After', is429 ? '5' : '2');
+          return c.json(
+            {
+              error: 'temporarily_unavailable',
+              error_description: 'Storage temporarily unavailable; please retry.',
+            },
+            is429 ? 429 : 503,
+          );
+        }
+        await kv.compareAndSwap(rtKey, rotatingJson, null);
+        throw err;
+      }
       if (!user) {
         await revokeDeviceRecord(kv, dKey, device, DEVICE_TTL_SEC);
+        await kv.compareAndSwap(rtKey, rotatingJson, null);
         return c.json({ error: 'invalid_grant' }, 400);
       }
 
@@ -1513,9 +1653,10 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
         device.authGeneration !== currentGeneration
       ) {
         await revokeDeviceRecord(kv, dKey, device, DEVICE_TTL_SEC);
+        await kv.compareAndSwap(rtKey, rotatingJson, null);
         await recordSecurityAudit({
           kv,
-          storage,
+          storage: c.env.MAINTENANCE_READ_ONLY === 'true' ? null : storage,
           event: 'SESSION_REVOKED',
           subjectEmailOrId: user.email,
           deviceId: device.deviceIdentifier,
@@ -1523,6 +1664,12 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
           status: 'ALERT',
           detail: 'refresh_stamp_or_generation_mismatch',
         });
+        return c.json({ error: 'invalid_grant' }, 400);
+      }
+
+      // Ensure our rotation lease is still held right before committing device update
+      const currentRtRaw = await kv.get(rtKey);
+      if (currentRtRaw !== rotatingJson) {
         return c.json({ error: 'invalid_grant' }, 400);
       }
 
@@ -1550,9 +1697,10 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
           device.tokenFamilyId,
           DEVICE_TTL_SEC,
         );
+        await kv.compareAndSwap(rtKey, rotatingJson, null);
         await recordSecurityAudit({
           kv,
-          storage,
+          storage: c.env.MAINTENANCE_READ_ONLY === 'true' ? null : storage,
           event: 'TOKEN_REFRESH_REUSE_DETECTED',
           subjectEmailOrId: user.email,
           deviceId: device.deviceIdentifier,
@@ -1568,14 +1716,18 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
         deviceIdentifier: device.deviceIdentifier,
         tokenFamilyId: device.tokenFamilyId,
       };
+      // Write `rt_used` and new `rt` BEFORE deleting the rotating `rt` key to close the reuse window
       await Promise.all([
         kv.put(refreshTokenUsedKey(incomingHash), JSON.stringify(usedRecord), {
           expirationTtl: DEVICE_TTL_SEC,
         }),
-        kv.put(refreshTokenIndexKey(nextRefreshHash), JSON.stringify(usedRecord), {
-          expirationTtl: DEVICE_TTL_SEC,
-        }),
+        kv.put(
+          refreshTokenIndexKey(nextRefreshHash),
+          JSON.stringify({ ...usedRecord, state: 'active' }),
+          { expirationTtl: DEVICE_TTL_SEC },
+        ),
       ]);
+      await kv.compareAndSwap(rtKey, rotatingJson, null);
 
       const accessToken = await signAccessJwt(
         {
@@ -1619,6 +1771,30 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
       );
     }
 
+    const loginEmailHash = (await sha256Hex(email)).slice(0, 16);
+    const [ipBurst, acctBurst] = await Promise.all([
+      consumeRateLimitBucket(kv, `bw:rl:login_burst:ip:${ipHash}`, 40, RATE_LIMIT_WINDOW_SEC),
+      consumeRateLimitBucket(
+        kv,
+        `bw:rl:login_burst:acct:${loginEmailHash}`,
+        30,
+        RATE_LIMIT_WINDOW_SEC,
+      ),
+    ]);
+    if (!ipBurst.allowed || !acctBurst.allowed) {
+      c.header(
+        'Retry-After',
+        String(Math.max(ipBurst.retryAfterSeconds, acctBurst.retryAfterSeconds)),
+      );
+      return c.json(
+        {
+          error: 'invalid_grant',
+          error_description: 'Too many login attempts. Try again later.',
+        },
+        429,
+      );
+    }
+
     const loginBuckets = await makeAuthBuckets('login', ipHash, email, {
       ipMax: 25,
       acctMax: 20,
@@ -1635,6 +1811,9 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
         429,
       );
     }
+
+    const auditStorageForLogin = (s: BitwardenStorageAdapter) =>
+      c.env.MAINTENANCE_READ_ONLY === 'true' ? null : s;
 
     let storage: BitwardenStorageAdapter;
     let binding: UserStorageBinding | null;
@@ -1666,7 +1845,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
       await recordRateLimitFailureBuckets(kv, loginBuckets);
       await recordSecurityAudit({
         kv,
-        storage,
+        storage: auditStorageForLogin(storage),
         event: 'LOGIN_PASSWORD_FAIL',
         subjectEmailOrId: email,
         deviceId: deviceIdentifier,
@@ -1737,7 +1916,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
           await recordRateLimitFailureBuckets(kv, tfaBuckets);
           await recordSecurityAudit({
             kv,
-            storage,
+            storage: auditStorageForLogin(storage),
             event: 'LOGIN_2FA_FAIL',
             subjectEmailOrId: email,
             deviceId: deviceIdentifier,
@@ -1759,7 +1938,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
           await recordRateLimitFailureBuckets(kv, tfaBuckets);
           await recordSecurityAudit({
             kv,
-            storage,
+            storage: auditStorageForLogin(storage),
             event: 'LOGIN_2FA_REPLAY',
             subjectEmailOrId: email,
             deviceId: deviceIdentifier,
@@ -1813,12 +1992,26 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
 
     if (c.env.MAINTENANCE_READ_ONLY !== 'true') {
       if (binding && binding.userId !== user.id) {
-        await saveUserStorageBinding(kv, {
-          ...binding,
-          userId: user.id,
-          updatedAt: new Date().toISOString(),
-        });
-      } else {
+        await withVaultWriteLock(
+          kv,
+          { email, userId: user.id, spreadsheetIds: [binding.spreadsheetId] },
+          async () => {
+            const freshBinding = await getUserStorageBinding(kv, email);
+            if (
+              freshBinding &&
+              freshBinding.spreadsheetId === binding!.spreadsheetId &&
+              !freshBinding.userId
+            ) {
+              await saveUserStorageBinding(kv, {
+                ...freshBinding,
+                userId: user.id,
+                updatedAt: new Date().toISOString(),
+              });
+            }
+          },
+          options.lockOptions,
+        );
+      } else if (!binding) {
         await kv.put(`bw:binding:uid:${user.id}`, user.email);
       }
     }
@@ -1860,6 +2053,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
       userId: user.id,
       deviceIdentifier,
       tokenFamilyId,
+      state: 'active',
     };
 
     await Promise.all([
@@ -1886,7 +2080,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
 
     await recordSecurityAudit({
       kv,
-      storage,
+      storage: auditStorageForLogin(storage),
       event: user.twoFactorEnabled ? 'LOGIN_2FA_OK' : 'LOGIN_OK',
       subjectEmailOrId: email,
       deviceId: deviceIdentifier,
@@ -1942,20 +2136,45 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
     requireAuth,
     enforceBodyLimit(BODY_LIMITS.AUTH_SMALL),
     async (c) => {
+      const kv = c.get('kv');
+      const { user } = c.get('auth');
+      const ipHash = await getIpHash(c);
+      const burst = await consumeRateLimitBucket(
+        kv,
+        `bw:rl:auth_secret_burst:${user.id}:${ipHash}`,
+        30,
+        RATE_LIMIT_WINDOW_SEC,
+      );
+      if (!burst.allowed) {
+        c.header('Retry-After', String(burst.retryAfterSeconds));
+        return c.json(bwError('Too many verification attempts. Try again later.'), 429);
+      }
+      const buckets = await makeAuthBuckets('verify_pw', ipHash, user.email, {
+        ipMax: 25,
+        acctMax: 20,
+        ipAcctMax: 10,
+      });
+      const rl = await checkRateLimitBuckets(kv, buckets);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSeconds));
+        return c.json(bwError('Too many failed password attempts. Try again later.'), 429);
+      }
+
       const rawBody = await readBoundedJson(c, BODY_LIMITS.AUTH_SMALL);
       const parsed = VerifyPasswordSchema.safeParse(rawBody);
       if (!parsed.success) {
         return c.json(bwError('Invalid password payload.'), 400);
       }
-      const { user } = c.get('auth');
       const ok = await verifyMasterPasswordServer(
         parsed.data.masterPasswordHash,
         user.masterPasswordSalt,
         user.masterPasswordHash,
       );
       if (!ok) {
+        await recordRateLimitFailureBuckets(kv, buckets);
         return c.json(bwError('Invalid password.'), 400);
       }
+      await resetRateLimitBucketsOnSuccess(kv, buckets);
       return c.json({});
     },
   );
@@ -1965,15 +2184,36 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
     requireAuth,
     enforceBodyLimit(BODY_LIMITS.AUTH_SMALL),
     async (c) => {
+      const kv = c.get('kv');
+      const { user, deviceId, storage } = c.get('auth');
+      const ipHash = await getIpHash(c);
+      const burst = await consumeRateLimitBucket(
+        kv,
+        `bw:rl:auth_secret_burst:${user.id}:${ipHash}`,
+        30,
+        RATE_LIMIT_WINDOW_SEC,
+      );
+      if (!burst.allowed) {
+        c.header('Retry-After', String(burst.retryAfterSeconds));
+        return c.json(bwError('Too many requests. Try again later.'), 429);
+      }
+      const buckets = await makeAuthBuckets('pw_change', ipHash, user.email, {
+        ipMax: 25,
+        acctMax: 20,
+        ipAcctMax: 10,
+      });
+      const rl = await checkRateLimitBuckets(kv, buckets);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSeconds));
+        return c.json(bwError('Too many failed password attempts. Try again later.'), 429);
+      }
+
       const rawBody = await readBoundedJson(c, BODY_LIMITS.AUTH_SMALL);
       const parsed = ChangePasswordSchema.safeParse(rawBody);
       if (!parsed.success) {
         return c.json(bwError('Invalid password update payload.'), 400);
       }
       const body = parsed.data;
-      const { user, deviceId, storage } = c.get('auth');
-      const kv = c.get('kv');
-      const ipHash = await getIpHash(c);
 
       return withLockedStorage(kv, { userId: user.id }, storage, async (storage) => {
         await assertActiveSheetBinding(kv, user.email, storage);
@@ -1992,8 +2232,10 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
           freshUser.masterPasswordHash,
         );
         if (!ok) {
+          await recordRateLimitFailureBuckets(kv, buckets);
           return c.json(bwError('Invalid password update payload.'), 400);
         }
+        await resetRateLimitBucketsOnSuccess(kv, buckets);
 
         const newSalt = generateRandomToken(16);
         const newServerHash = await hashMasterPasswordServer(
@@ -2038,15 +2280,36 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
     requireAuth,
     enforceBodyLimit(BODY_LIMITS.AUTH_SMALL),
     async (c) => {
+      const kv = c.get('kv');
+      const { user, deviceId, storage } = c.get('auth');
+      const ipHash = await getIpHash(c);
+      const burst = await consumeRateLimitBucket(
+        kv,
+        `bw:rl:auth_secret_burst:${user.id}:${ipHash}`,
+        30,
+        RATE_LIMIT_WINDOW_SEC,
+      );
+      if (!burst.allowed) {
+        c.header('Retry-After', String(burst.retryAfterSeconds));
+        return c.json(bwError('Too many requests. Try again later.'), 429);
+      }
+      const buckets = await makeAuthBuckets('kdf_change', ipHash, user.email, {
+        ipMax: 25,
+        acctMax: 20,
+        ipAcctMax: 10,
+      });
+      const rl = await checkRateLimitBuckets(kv, buckets);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSeconds));
+        return c.json(bwError('Too many failed password attempts. Try again later.'), 429);
+      }
+
       const rawBody = await readBoundedJson(c, BODY_LIMITS.AUTH_SMALL);
       const parsed = ChangeKdfSchema.safeParse(rawBody);
       if (!parsed.success) {
         return c.json(bwError('Invalid KDF update payload.'), 400);
       }
       const body = parsed.data;
-      const { user, deviceId, storage } = c.get('auth');
-      const kv = c.get('kv');
-      const ipHash = await getIpHash(c);
 
       return withLockedStorage(kv, { userId: user.id }, storage, async (storage) => {
         await assertActiveSheetBinding(kv, user.email, storage);
@@ -2066,8 +2329,10 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
           freshUser.masterPasswordHash,
         );
         if (!ok) {
+          await recordRateLimitFailureBuckets(kv, buckets);
           return c.json(bwError('Invalid master password.'), 400);
         }
+        await resetRateLimitBucketsOnSuccess(kv, buckets);
 
         const newPw =
           body.authenticationData?.masterPasswordHash ?? body.newMasterPasswordHash;
@@ -2165,14 +2430,36 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
     requireAuth,
     enforceBodyLimit(BODY_LIMITS.AUTH_SMALL),
     async (c) => {
+      const { user, storage } = c.get('auth');
+      const kv = c.get('kv');
+      const keyring = c.get('keyring');
+      const ipHash = await getIpHash(c);
+      const burst = await consumeRateLimitBucket(
+        kv,
+        `bw:rl:auth_secret_burst:${user.id}:${ipHash}`,
+        30,
+        RATE_LIMIT_WINDOW_SEC,
+      );
+      if (!burst.allowed) {
+        c.header('Retry-After', String(burst.retryAfterSeconds));
+        return c.json(bwError('Too many requests. Try again later.'), 429);
+      }
+      const buckets = await makeAuthBuckets('2fa_manage', ipHash, user.email, {
+        ipMax: 25,
+        acctMax: 20,
+        ipAcctMax: 10,
+      });
+      const rl = await checkRateLimitBuckets(kv, buckets);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSeconds));
+        return c.json(bwError('Too many failed attempts. Try again later.'), 429);
+      }
+
       const rawBody = await readBoundedJson(c, BODY_LIMITS.AUTH_SMALL);
       const parsed = TwoFactorGetAuthSchema.safeParse(rawBody);
       if (!parsed.success) {
         return c.json(bwError('Invalid payload.'), 400);
       }
-      const { user, storage } = c.get('auth');
-      const kv = c.get('kv');
-      const keyring = c.get('keyring');
 
       return withLockedStorage(kv, { userId: user.id }, storage, async (storage) => {
         await assertActiveSheetBinding(kv, user.email, storage);
@@ -2191,8 +2478,10 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
           freshUser.masterPasswordHash,
         );
         if (!ok) {
+          await recordRateLimitFailureBuckets(kv, buckets);
           return c.json(bwError('Invalid password.'), 400);
         }
+        await resetRateLimitBucketsOnSuccess(kv, buckets);
 
         let secret: string;
         if (freshUser.twoFactorEnabled && freshUser.encryptedTotpSecret) {
@@ -2235,15 +2524,37 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
       trustedBaseUrl: string;
     };
   }>) {
+    const { user, deviceId, storage } = c.get('auth');
+    const kv = c.get('kv');
+    const keyring = c.get('keyring');
+    const ipHash = await getIpHash(c);
+    const burst = await consumeRateLimitBucket(
+      kv,
+      `bw:rl:auth_secret_burst:${user.id}:${ipHash}`,
+      30,
+      RATE_LIMIT_WINDOW_SEC,
+    );
+    if (!burst.allowed) {
+      c.header('Retry-After', String(burst.retryAfterSeconds));
+      return c.json(bwError('Too many requests. Try again later.'), 429);
+    }
+    const buckets = await makeAuthBuckets('2fa_manage', ipHash, user.email, {
+      ipMax: 25,
+      acctMax: 20,
+      ipAcctMax: 10,
+    });
+    const rl = await checkRateLimitBuckets(kv, buckets);
+    if (!rl.allowed) {
+      c.header('Retry-After', String(rl.retryAfterSeconds));
+      return c.json(bwError('Too many failed attempts. Try again later.'), 429);
+    }
+
     const rawBody = await readBoundedJson(c, BODY_LIMITS.AUTH_SMALL);
     const parsed = TwoFactorEnableSchema.safeParse(rawBody);
     if (!parsed.success) {
       return c.json(bwError('Invalid verification payload.'), 400);
     }
     const body = parsed.data;
-    const { user, deviceId, storage } = c.get('auth');
-    const kv = c.get('kv');
-    const keyring = c.get('keyring');
 
     return withLockedStorage(kv, { userId: user.id }, storage, async (storage) => {
       await assertActiveSheetBinding(kv, user.email, storage);
@@ -2262,22 +2573,36 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
         freshUser.masterPasswordHash,
       );
       if (!ok) {
+        await recordRateLimitFailureBuckets(kv, buckets);
         return c.json(bwError('Invalid password.'), 400);
       }
 
       const encryptedPending =
         freshUser.pendingEncryptedTotpSecret ?? freshUser.encryptedTotpSecret;
-      const secret = encryptedPending
-        ? await decryptAtRest(keyring, encryptedPending, totpAad(freshUser.id), 'totp')
-        : body.key;
+      let secret: string | undefined;
+      if (encryptedPending) {
+        secret = await decryptAtRest(keyring, encryptedPending, totpAad(freshUser.id), 'totp');
+      } else if (body.key) {
+        try {
+          const decoded = base32ToBytes(body.key);
+          if (decoded.byteLength < 16) {
+            return c.json(bwError('TOTP key must be at least 128 bits.'), 400);
+          }
+          secret = body.key.toUpperCase().replace(/[\s=-]+/g, '');
+        } catch {
+          return c.json(bwError('Invalid Base32 TOTP key.'), 400);
+        }
+      }
       if (!secret) {
         return c.json(bwError('No TOTP key initialized.'), 400);
       }
 
       const verified = verifyTotpCode(secret, body.token, { window: 1 });
       if (!verified.valid || verified.matchedCounter === undefined) {
+        await recordRateLimitFailureBuckets(kv, buckets);
         return c.json(bwError('Invalid verification code.'), 400);
       }
+      await resetRateLimitBucketsOnSuccess(kv, buckets);
 
       const replayOk = await kv.putIfAbsent(
         `bw:totp:used:${freshUser.id}:${verified.matchedCounter}`,
@@ -2348,13 +2673,35 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
       trustedBaseUrl: string;
     };
   }>) {
+    const { user, deviceId, storage } = c.get('auth');
+    const kv = c.get('kv');
+    const ipHash = await getIpHash(c);
+    const burst = await consumeRateLimitBucket(
+      kv,
+      `bw:rl:auth_secret_burst:${user.id}:${ipHash}`,
+      30,
+      RATE_LIMIT_WINDOW_SEC,
+    );
+    if (!burst.allowed) {
+      c.header('Retry-After', String(burst.retryAfterSeconds));
+      return c.json(bwError('Too many requests. Try again later.'), 429);
+    }
+    const buckets = await makeAuthBuckets('2fa_manage', ipHash, user.email, {
+      ipMax: 25,
+      acctMax: 20,
+      ipAcctMax: 10,
+    });
+    const rl = await checkRateLimitBuckets(kv, buckets);
+    if (!rl.allowed) {
+      c.header('Retry-After', String(rl.retryAfterSeconds));
+      return c.json(bwError('Too many failed attempts. Try again later.'), 429);
+    }
+
     const rawBody = await readBoundedJson(c, BODY_LIMITS.AUTH_SMALL);
     const parsed = TwoFactorDisableSchema.safeParse(rawBody);
     if (!parsed.success) {
       return c.json(bwError('Invalid payload.'), 400);
     }
-    const { user, deviceId, storage } = c.get('auth');
-    const kv = c.get('kv');
 
     return withLockedStorage(kv, { userId: user.id }, storage, async (storage) => {
       await assertActiveSheetBinding(kv, user.email, storage);
@@ -2373,8 +2720,10 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
         freshUser.masterPasswordHash,
       );
       if (!ok) {
+        await recordRateLimitFailureBuckets(kv, buckets);
         return c.json(bwError('Invalid password.'), 400);
       }
+      await resetRateLimitBucketsOnSuccess(kv, buckets);
 
       const nowMs = Date.now();
       await storage.saveUser({
@@ -2382,6 +2731,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
         twoFactorEnabled: false,
         encryptedTotpSecret: undefined,
         pendingEncryptedTotpSecret: undefined,
+        recoveryCodeHash: undefined,
         revisionDate: nowMs,
         updatedAt: new Date(nowMs).toISOString(),
       });
@@ -2424,13 +2774,35 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
     requireAuth,
     enforceBodyLimit(BODY_LIMITS.AUTH_SMALL),
     async (c) => {
+      const { user, storage } = c.get('auth');
+      const kv = c.get('kv');
+      const ipHash = await getIpHash(c);
+      const burst = await consumeRateLimitBucket(
+        kv,
+        `bw:rl:auth_secret_burst:${user.id}:${ipHash}`,
+        30,
+        RATE_LIMIT_WINDOW_SEC,
+      );
+      if (!burst.allowed) {
+        c.header('Retry-After', String(burst.retryAfterSeconds));
+        return c.json(bwError('Too many requests. Try again later.'), 429);
+      }
+      const buckets = await makeAuthBuckets('2fa_manage', ipHash, user.email, {
+        ipMax: 25,
+        acctMax: 20,
+        ipAcctMax: 10,
+      });
+      const rl = await checkRateLimitBuckets(kv, buckets);
+      if (!rl.allowed) {
+        c.header('Retry-After', String(rl.retryAfterSeconds));
+        return c.json(bwError('Too many failed attempts. Try again later.'), 429);
+      }
+
       const rawBody = await readBoundedJson(c, BODY_LIMITS.AUTH_SMALL);
       const parsed = TwoFactorGetAuthSchema.safeParse(rawBody);
       if (!parsed.success) {
         return c.json(bwError('Invalid payload.'), 400);
       }
-      const { user, storage } = c.get('auth');
-      const kv = c.get('kv');
       return withLockedStorage(kv, { userId: user.id }, storage, async (storage) => {
         await assertActiveSheetBinding(kv, user.email, storage);
         const freshUser = await storage.getUserById(user.id);
@@ -2447,8 +2819,10 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
           freshUser.masterPasswordHash,
         );
         if (!ok) {
+          await recordRateLimitFailureBuckets(kv, buckets);
           return c.json(bwError('Invalid password.'), 400);
         }
+        await resetRateLimitBucketsOnSuccess(kv, buckets);
         const code = generateRandomToken(16).toUpperCase().replace(/[^A-Z0-9]/g, '');
         await storage.saveUser({
           ...freshUser,
@@ -2609,8 +2983,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
     const { user, storage } = c.get('auth');
     const idCheck = safeIdSchema.safeParse(c.req.param('id'));
     if (!idCheck.success) return c.json(bwError('Invalid folder id'), 400);
-    const folders = await storage.listFolders(user.id);
-    const found = folders.find((f) => f.id === idCheck.data);
+    const found = await storage.getFolderById(user.id, idCheck.data);
     if (!found) return c.json(bwError('Folder not found'), 404);
     return c.json(serializeFolder(found));
   });
@@ -2660,8 +3033,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
 
     return withLockedStorage(kv, { userId: user.id }, storage, async (storage) => {
       await assertActiveSheetBinding(kv, user.email, storage);
-      const folders = await storage.listFolders(user.id);
-      const existing = folders.find((f) => f.id === idCheck.data);
+      const existing = await storage.getFolderById(user.id, idCheck.data);
       if (!existing) return c.json(bwError('Folder not found'), 404);
 
       const updated: BwFolderRecord = {
@@ -2687,8 +3059,8 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
 
     return withLockedStorage(kv, { userId: user.id }, storage, async (storage) => {
       await assertActiveSheetBinding(kv, user.email, storage);
-      const folders = await storage.listFolders(user.id);
-      if (!folders.some((f) => f.id === id)) {
+      const existingFolder = await storage.getFolderById(user.id, id);
+      if (!existingFolder) {
         return c.json(bwError('Folder not found'), 404);
       }
 
@@ -2724,8 +3096,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
     const { user, storage } = c.get('auth');
     const idCheck = safeIdSchema.safeParse(c.req.param('id'));
     if (!idCheck.success) return c.json(bwError('Invalid cipher id'), 400);
-    const ciphers = await storage.listCiphers(user.id);
-    const found = ciphers.find((item) => item.id === idCheck.data);
+    const found = await storage.getCipherById(user.id, idCheck.data);
     if (!found) return c.json(bwError('Cipher not found'), 404);
     return c.json(serializeCipher(found, true));
   });
@@ -2736,8 +3107,8 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
     folderId: string | null | undefined,
   ): Promise<boolean> {
     if (!folderId) return true;
-    const folders = await storage.listFolders(userId);
-    return folders.some((f) => f.id === folderId);
+    const found = await storage.getFolderById(userId, folderId);
+    return found !== null;
   }
 
   async function createCipher(c: Context<{
@@ -2972,14 +3343,8 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
             committedCipherChunks += 1;
           }
         } catch (err) {
-          if (committedCipherChunks === 0 && foldersToInsert.length > 0) {
-            await storage
-              .deleteFolders(
-                user.id,
-                foldersToInsert.map((f) => f.id),
-              )
-              .catch(() => {});
-          } else if (committedCipherChunks > 0) {
+          // Do not delete deterministic folders on ambiguous/timeout errors; retry is idempotent.
+          if (committedCipherChunks > 0) {
             await bumpUserRevision(kv, user.id).catch(() => {});
           }
           throw err;
@@ -3108,8 +3473,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
 
     return withLockedStorage(kv, { userId: user.id }, storage, async (storage) => {
       await assertActiveSheetBinding(kv, user.email, storage);
-      const ciphers = await storage.listCiphers(user.id);
-      const existing = ciphers.find((item) => item.id === idCheck.data);
+      const existing = await storage.getCipherById(user.id, idCheck.data);
       if (!existing) return c.json(bwError('Cipher not found'), 404);
 
       const updated = buildCipherFromPayload(
@@ -3137,8 +3501,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
 
     return withLockedStorage(kv, { userId: user.id }, storage, async (storage) => {
       await assertActiveSheetBinding(kv, user.email, storage);
-      const ciphers = await storage.listCiphers(user.id);
-      const existing = ciphers.find((item) => item.id === idCheck.data);
+      const existing = await storage.getCipherById(user.id, idCheck.data);
       if (!existing) return c.json(bwError('Cipher not found'), 404);
 
       const nowIso = new Date().toISOString();
@@ -3161,8 +3524,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
 
     return withLockedStorage(kv, { userId: user.id }, storage, async (storage) => {
       await assertActiveSheetBinding(kv, user.email, storage);
-      const ciphers = await storage.listCiphers(user.id);
-      const existing = ciphers.find((item) => item.id === idCheck.data);
+      const existing = await storage.getCipherById(user.id, idCheck.data);
       if (!existing) return c.json(bwError('Cipher not found'), 404);
 
       const updated: BwCipherRecord = {
@@ -3192,8 +3554,8 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
 
     return withLockedStorage(kv, { userId: user.id }, storage, async (storage) => {
       await assertActiveSheetBinding(kv, user.email, storage);
-      const owned = await storage.listCiphers(user.id);
-      if (!owned.some((item) => item.id === idCheck.data)) {
+      const existing = await storage.getCipherById(user.id, idCheck.data);
+      if (!existing) {
         return c.json(bwError('Cipher not found'), 404);
       }
 
@@ -3206,7 +3568,7 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
   app.delete('/api/ciphers/:id', requireAuth, deleteSingleCipher);
   app.post('/api/ciphers/:id/delete', requireAuth, deleteSingleCipher);
 
-  // Audit logs (prefers tamper-evident D1 hash chain when available, falls back to Sheet logs)
+  // Audit logs (strictly scoped by user email hash; never leaks shared-Sheet metadata)
   app.get('/api/audit', requireAuth, async (c) => {
     const kv = c.get('kv');
     const { storage, user } = c.get('auth');
@@ -3214,16 +3576,19 @@ export function createBitwardenApp(options: CreateBitwardenAppOptions = {}) {
     const limit = Number.isFinite(limitParam)
       ? Math.min(200, Math.max(1, Math.floor(limitParam)))
       : 50;
+    const subjectHash = await pseudonymizeEmail(user.email);
     if (kv.listAuditChain) {
-      const subjectHash = await pseudonymizeEmail(user.email);
-      const chain = await kv.listAuditChain(200);
-      const scoped = chain.filter((e) => e.subjectHash === subjectHash).slice(0, limit);
-      if (scoped.length > 0) {
-        return c.json({ entries: scoped, source: 'd1_hash_chain' });
-      }
+      const scoped = await kv.listAuditChain(limit, { subjectHash });
+      return c.json({ entries: scoped, source: 'd1_hash_chain' });
     }
-    const entries = await storage.listAuditLogs(limit);
-    return c.json({ entries, source: 'sheet' });
+    const rawEntries = await storage.listAuditLogs(Math.min(500, limit * 5));
+    const scopedSheetEntries = rawEntries
+      .filter((e) => {
+        const d = e.detail ?? '';
+        return d === subjectHash || d.startsWith(`${subjectHash} `);
+      })
+      .slice(0, limit);
+    return c.json({ entries: scopedSheetEntries, source: 'sheet' });
   });
 
   return app;

@@ -98,6 +98,16 @@ class FakeD1Database implements D1DatabaseLike {
             results: last ? ([{ entry_hash: last.entry_hash }] as T[]) : [],
           };
         }
+        if (q.startsWith('SELECT id, ts, event') && q.includes('WHERE subject_hash =')) {
+          const subjectHash = String(bound[0]);
+          const limit = Number(bound[1]);
+          return {
+            results: [...db.auditLogs]
+              .reverse()
+              .filter((r) => r.subject_hash === subjectHash)
+              .slice(0, limit) as T[],
+          };
+        }
         if (q.startsWith('SELECT id, ts, event')) {
           const limit = Number(bound[0]);
           return {
@@ -220,6 +230,11 @@ class FakeD1Database implements D1DatabaseLike {
           return { success: true, meta: { changes } };
         }
         if (q.startsWith('INSERT INTO security_audit_logs')) {
+          const expectedPrev = String(bound[7]);
+          const lastPrev = db.auditLogs[db.auditLogs.length - 1]?.entry_hash ?? 'GENESIS';
+          if (q.includes('WHERE COALESCE(') && lastPrev !== expectedPrev) {
+            return { success: true, meta: { changes: 0 } };
+          }
           db.auditLogs.push({
             id: db.auditLogs.length + 1,
             ts: String(bound[0]),
@@ -229,7 +244,7 @@ class FakeD1Database implements D1DatabaseLike {
             ip_hash: String(bound[4]),
             status: String(bound[5]),
             detail: bound[6] === null ? null : String(bound[6]),
-            prev_hash: String(bound[7]),
+            prev_hash: expectedPrev,
             entry_hash: String(bound[8]),
           });
           return { success: true, meta: { changes: 1 } };

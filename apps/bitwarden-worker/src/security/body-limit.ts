@@ -84,7 +84,11 @@ export async function readStreamWithLimit(
     combined.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder('utf-8', { fatal: true }).decode(combined);
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(combined);
+  } catch {
+    throw new InvalidJsonPayloadError('Invalid UTF-8 request body');
+  }
 }
 
 /**
